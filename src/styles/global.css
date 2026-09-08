@@ -1,6 +1,7 @@
 /* ============================================================
-   fuwaki's blog — Ne 风格：思绪网络
-   好奇心 · 生命感 · 淡蓝清新 · 极简克制
+   fuwaki's blog — 等高线场
+   纯色底（body）+ 等高线场（ContourField canvas）
+   页面组件是场中的峰：锐利的 1px 等值线 · 柔和的地形起伏
    ============================================================ */
 
 :root {
@@ -20,7 +21,6 @@
 	--accent-subtle: #e6f2ff;   /* 极浅蓝：用于背景高亮 */
 
 	/* 网格和线条 */
-	--grid: #e0e8f0;
 	--line: #d5e0ea;
 
 	/* 动效参数 */
@@ -53,7 +53,6 @@ html.dark {
 	--accent-lighter: #cce0ff;
 	--accent-subtle: #0f1a2a;
 
-	--grid: #1a2029;
 	--line: #252d38;
 
 	color-scheme: dark;
@@ -77,42 +76,14 @@ body {
 	font-size: 16px;
 	line-height: 1.75;
 	color: var(--fg);
+	/* 纯色底：等高线场由 ContourField canvas 全权绘制 */
 	background-color: var(--bg);
-	/* 十字细线网格背景 */
-	background-image:
-		linear-gradient(to right, var(--grid) 1px, transparent 1px),
-		linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
-	background-size: 40px 40px;
-	background-position: center center;
 	word-wrap: break-word;
 	overflow-wrap: break-word;
 	text-autospace: normal;
 	transition:
 		background-color 0.3s ease,
 		color 0.3s ease;
-}
-
-/* 背景网格缓慢漂移 —— 思绪在流动 */
-@keyframes grid-drift {
-	0% { background-position: 0 0; }
-	100% { background-position: 40px 40px; }
-}
-
-body::before {
-	content: '';
-	position: fixed;
-	top: 0;
-	left: 0;
-	right: 0;
-	bottom: 0;
-	background-image:
-		linear-gradient(to right, var(--grid) 1px, transparent 1px),
-		linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
-	background-size: 40px 40px;
-	animation: grid-drift var(--flow-duration) linear infinite;
-	pointer-events: none;
-	z-index: -1;
-	opacity: 0.4;
 }
 
 ::selection {
@@ -397,7 +368,6 @@ a.tag:hover {
 		transition-duration: 0.01ms !important;
 	}
 	html { scroll-behavior: auto; }
-	body::before { animation: none; }
 }
 
 @media (max-width: 640px) {
