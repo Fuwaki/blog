@@ -1,0 +1,70 @@
+---
+import BaseHead from '../components/BaseHead.astro';
+import Footer from '../components/Footer.astro';
+import Header from '../components/Header.astro';
+import { SITE_TITLE, SOCIAL_LINKS } from '../consts';
+
+const skills = ['Rust', 'Python', 'Go', 'C', 'C++', 'TypeScript', 'Vue.js', 'STM32', 'ESP32', 'Raspberry Pi Pico'];
+const learning = ['PyTorch', '机器学习', '自动控制'];
+const env = ['Arch Linux', 'KDE Plasma', 'VS Code'];
+---
+
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<BaseHead title={`关于 · ${SITE_TITLE}`} description="关于 Fuwaki 和这个博客" />
+	</head>
+	<body>
+		<Header />
+		<main>
+			<article class="prose">
+				<h1>关于</h1>
+
+				<p>你好，我是 <strong>Fuwaki</strong> 🫠</p>
+				<p>
+					湖科大（HNUST）机器人工程专业大三在读。喜欢各个领域有趣的知识，喜欢实践——「全沾」工程师，
+					有过桌面端、Web 和嵌入式开发经历，正在学习机器学习与自动控制相关的知识。
+					最好来和我一起干点好玩的。
+				</p>
+				<blockquote>名字来源于日语「ふわり」(fuwari)，以前叫 Fly。</blockquote>
+
+				<h2>正在使用的技术</h2>
+				<p class="chips">
+					{skills.map((s) => <span class="tag">{s}</span>)}
+				</p>
+
+				<h2>想要学习</h2>
+				<p class="chips">
+					{learning.map((s) => <span class="tag">{s}</span>)}
+				</p>
+
+				<h2>工作环境</h2>
+				<p class="chips">
+					{env.map((s) => <span class="tag">{s}</span>)}
+				</p>
+
+				<h2>联系我</h2>
+				<ul>
+					<li>GitHub：<a href={SOCIAL_LINKS.github} target="_blank" rel="noopener noreferrer">{SOCIAL_LINKS.github}</a></li>
+					<li>邮箱：<a href={`mailto:${SOCIAL_LINKS.email}`}>{SOCIAL_LINKS.email}</a></li>
+					<li>Bilibili：<a href={SOCIAL_LINKS.bilibili} target="_blank" rel="noopener noreferrer">Fuwaki在学啦</a></li>
+				</ul>
+				<p>
+					<code>git merge --social-branch=friend</code> —— 如果可以的话，交个朋友 😉
+				</p>
+
+				<h2>关于这个博客</h2>
+				<p>
+					用 <a href="https://astro.build" target="_blank" rel="noopener noreferrer">Astro</a> 搭建，
+					记录技术笔记、折腾过程与生活随想。文章有错或想讨论？直接发邮件或在 GitHub 提 Issue 即可。
+				</p>
+			</article>
+		</main>
+		<Footer />
+	</body>
+</html>
+
+<style>
+	.chips { display: flex; flex-wrap: wrap; gap: 0.5em; }
+	.chips .tag { font-size: 0.85em; padding: 0.15em 0.65em; }
+</style>

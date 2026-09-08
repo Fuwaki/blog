@@ -1,0 +1,10 @@
+---
+interface Props {
+	date: Date;
+}
+
+const { date } = Astro.props;
+const iso = date.toISOString().slice(0, 10);
+---
+
+<time datetime={date.toISOString()}>{iso}</time>

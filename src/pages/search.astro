@@ -1,0 +1,121 @@
+---
+import BaseHead from '../components/BaseHead.astro';
+import Footer from '../components/Footer.astro';
+import Header from '../components/Header.astro';
+import { SITE_TITLE } from '../consts';
+---
+
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<BaseHead title={`搜索 · ${SITE_TITLE}`} description="搜索站内文章" />
+	</head>
+	<body>
+		<Header />
+		<main>
+			<h1>搜索</h1>
+			<div class="search-box">
+				<span class="prompt-sign" aria-hidden="true">&gt;_</span>
+				<input
+					id="search-input"
+					type="search"
+					placeholder="输入关键词，匹配标题 / 标签 / 正文…"
+					autocomplete="off"
+					autofocus
+				/>
+			</div>
+			<p id="search-status" class="status">输入关键词开始搜索。</p>
+			<ul id="search-results" class="results"></ul>
+		</main>
+		<Footer />
+		<script is:inline src="/search.js"></script>
+	</body>
+</html>
+
+<style>
+	h1 {
+		margin-bottom: 0.6em;
+	}
+	.search-box {
+		display: flex;
+		align-items: center;
+		gap: 0.7em;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg-subtle);
+		padding: 0.7em 1em;
+		transition: border-color 0.15s ease;
+	}
+	.search-box:focus-within {
+		border-color: var(--accent);
+	}
+	.prompt-sign {
+		color: var(--accent);
+		font-weight: 700;
+	}
+	input {
+		flex: 1;
+		border: none;
+		background: transparent;
+		color: var(--fg);
+		font: inherit;
+		font-size: 1em;
+		outline: none;
+	}
+	input::placeholder {
+		color: var(--fg-muted);
+	}
+	.status {
+		color: var(--fg-muted);
+		font-size: 0.85em;
+		margin: 1em 0 0;
+	}
+</style>
+
+<style is:global>
+	#search-results {
+		list-style: none;
+		margin: 1.5em 0;
+		padding: 0;
+	}
+	#search-results li {
+		border-bottom: 1px solid var(--border-subtle);
+	}
+	#search-results li a {
+		display: block;
+		padding: 1em 0.2em;
+		color: var(--fg);
+		text-decoration: none;
+	}
+	#search-results .r-meta {
+		display: flex;
+		align-items: center;
+		gap: 0.8em;
+		font-size: 0.8em;
+		color: var(--fg-muted);
+		margin-bottom: 0.25em;
+	}
+	#search-results .r-title {
+		display: block;
+		font-size: 1.15em;
+		font-weight: 700;
+		transition:
+			color 0.15s ease,
+			transform 0.2s ease;
+	}
+	#search-results li a:hover .r-title {
+		color: var(--accent);
+		transform: translateX(4px);
+	}
+	#search-results .r-desc {
+		display: block;
+		font-size: 0.88em;
+		color: var(--fg-muted);
+	}
+	#search-results mark {
+		background: var(--accent-subtle);
+		color: var(--accent-strong);
+		padding: 0 0.1em;
+		border-radius: 2px;
+	}
+</style>

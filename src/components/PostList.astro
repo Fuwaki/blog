@@ -1,0 +1,115 @@
+---
+import type { CollectionEntry } from 'astro:content';
+import FormattedDate from './FormattedDate.astro';
+
+interface Props {
+	posts: CollectionEntry<'blog'>[];
+}
+
+const { posts } = Astro.props;
+---
+
+<ul class="post-list">
+	{
+		posts.map((post, index) => (
+			<li>
+				<a href={`/blog/${post.id}/`}>
+					<span class="node-indicator" aria-hidden="true"></span>
+					<span class="meta">
+						<FormattedDate date={post.data.pubDate} />
+						{post.data.tags.length > 0 && (
+							<span class="tags">
+								{post.data.tags.map((tag) => (
+									<span class="tag">{tag}</span>
+								))}
+							</span>
+						)}
+					</span>
+					<span class="title">{post.data.title}</span>
+					<span class="desc">{post.data.description}</span>
+				</a>
+			</li>
+		))
+	}
+</ul>
+
+<style>
+	.post-list {
+		list-style: none;
+		margin: 1.5em 0;
+		padding: 0;
+	}
+	li {
+		position: relative;
+		padding-left: 1.6em;
+	}
+	/* 思绪连接线：垂直贯穿所有节点 */
+	li::before {
+		content: '';
+		position: absolute;
+		left: 5px;
+		top: 0;
+		bottom: 0;
+		width: 1px;
+		background: var(--line);
+	}
+	li:last-child::before {
+		bottom: auto;
+		height: 1.6em; /* 最后一个节点只连接到圆点处 */
+	}
+	li a {
+		display: block;
+		padding: 1.1em 0 1.1em 1.4em;
+		color: var(--fg);
+		text-decoration: none;
+		position: relative;
+	}
+	li a::after { display: none; } /* 移除链接下划线 */
+
+	/* 节点指示器：小圆点，中心对齐 meta 行 */
+	.node-indicator {
+		position: absolute;
+		left: 1px;
+		top: 1.55em;
+		width: 9px;
+		height: 9px;
+		border-radius: 50%;
+		background: var(--bg);
+		border: 2px solid var(--border);
+		transition: all 0.2s ease;
+		z-index: 1;
+	}
+	li:hover .node-indicator {
+		border-color: var(--accent-light);
+		background: var(--accent-subtle);
+	}
+	
+	.meta {
+		display: flex;
+		align-items: center;
+		gap: 0.8em;
+		font-size: 0.8em;
+		color: var(--fg-muted);
+		margin-bottom: 0.3em;
+	}
+	.tags {
+		display: inline-flex;
+		gap: 0.4em;
+		flex-wrap: wrap;
+	}
+	.title {
+		display: block;
+		margin: 0.25em 0;
+		font-size: 1.15em;
+		font-weight: 700;
+		transition: all 0.2s ease;
+	}
+	.desc {
+		display: block;
+		font-size: 0.88em;
+		color: var(--fg-muted);
+	}
+	li a:hover .title {
+		color: var(--accent);
+	}
+</style>
