@@ -265,6 +265,56 @@ th { background: var(--bg-subtle); }
 
 .prose li::marker { color: var(--accent); }
 
+/* ---------- 数学公式（KaTeX） ---------- */
+.katex-display {
+	overflow-x: auto;
+	overflow-y: hidden;
+	padding: 0.4em 0;
+	margin: 1.4em 0;
+}
+.katex {
+	font-size: 1.02em;
+}
+
+/* ---------- 文章内联原理图（SVG） ---------- */
+.diagram {
+	margin: 1.8em 0;
+	padding: 1.1em 1em 0.9em;
+	background: var(--bg-subtle);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	--c1: #0066cc;
+	--c2: #0e8a7d;
+	--c3: #c26a28;
+	--c4: #7c4dff;
+	--c5: #c93b6b;
+	--success: #1b8a4b;
+	--warning: #b86e00;
+	--muted: var(--fg-muted);
+}
+html.dark .diagram {
+	--c1: #5aa6ff;
+	--c2: #34c7b4;
+	--c3: #e89756;
+	--c4: #b18cff;
+	--c5: #f06d9a;
+	--success: #45c47c;
+	--warning: #eab04d;
+	--muted: var(--fg-muted);
+}
+.diagram svg {
+	display: block;
+	width: 100%;
+	height: auto;
+	font-family: var(--font-mono), var(--font-cjk);
+}
+.diagram figcaption {
+	margin-top: 0.7em;
+	text-align: center;
+	font-size: 0.84em;
+	color: var(--fg-muted);
+}
+
 /* ---------- Markdown 正文标题 ---------- */
 .prose h2 {
 	margin-top: 2.2em;
