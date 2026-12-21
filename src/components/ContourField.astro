@@ -1,898 +1,1358 @@
 <!--
-  ContourField：全站等高线场背景（距离场 · 严格等距）
-  数学上最省心的做法：把页面正文的"文字墨迹"当作地形，对它做精确欧氏
-  距离变换（Felzenszwalb & Huttenlocher），得到距离场 d(x,y)。
-  距离场有个漂亮性质：|∇d| ≡ 1，所以 d = 常数的等值线天然**严格等距**——
-  线间距就等于你设的像素值，高度值本身没有任何调参意义。
-  于是参数只剩两个：RING_GAP（线间距）和 RING_COUNT（向外几圈）。
-  视觉效果：一圈圈等高线贴着文字、向外均匀铺开，越外越淡 → 景深。
-  鼠标下方把距离拉近一点，地形在指针处微微隆起。
-  呼吸：整组等值线同步内缩/外扩（间距不变），页面像在轻轻呼吸。
-  曲线绘制：marching squares 采样 → 线段串链 → 向心 Catmull-Rom
-  （centripetal α=1/2，无尖点/自交）→ 三次贝塞尔描边。
+  ContourField：Alpine Lab × 极客工程手账 全站地形等高线场
+  核心流程：
+  1) 采集文档坐标下的正文行盒与视觉块（图、公式、代码块、标签云），
+     修复视口剔除 bug 并消除逐字符测量的开销；
+  2) 带外扩边距（overscan）的二维精确欧氏距离变换（Felzenszwalb & Huttenlocher）
+     + 两遍可分离滑窗盒式平滑，消除边缘折弯与八角伪影；
+  3) 上传为 RG8 16 位高精度距离纹理，由 WebGL2 片元着色器做 4×4 三次 B 样条插值
+     + fwidth 屏幕空间抗锯齿绘制计曲线/首曲线、近峰微光、光标聚光提亮与点击涟漪；
+     WebGL2 不可用或上下文丢失时自动降级到 Canvas 2D Marching Squares。
+  4) 仅在滚动、尺寸、字体或 DOM 变化时重算 EDT；光标、呼吸与涟漪完全在 GPU 完成。
 -->
 <script>
-	(() => {
-		const ID = 'contour-field';
+	interface Box {
+		x: number;
+		y: number;
+		w: number;
+		h: number;
+	}
+	interface SourceGroup {
+		t: number;
+		b: number;
+		boxes: Box[];
+	}
+	interface Ripple {
+		x: number;
+		y: number;
+		start: number;
+		active: boolean;
+	}
+	type RGB = [number, number, number];
+	interface Palette {
+		line: RGB;
+		index: RGB;
+		glow: RGB;
+		tint: RGB;
+		lineHex: string;
+		indexHex: string;
+		glowHex: string;
+		isDark: boolean;
+	}
+	interface ContourEngineState {
+		ensureMounted: () => void;
+		onPageLoad: () => void;
+	}
 
-		// ============ 可调参数（就这几个） ============
+	const win = window as Window & { __contourFieldState?: ContourEngineState };
 
-		const RING_GAP = 26; // 第一圈到文字的距离（px）
-		// 间距增长系数：每往外一圈，相邻间距乘以这个数。
-		// 1 = 严格等距；1.1 轻微疏开；1.22 明显"越远越舒朗"；1.4+ 很夸张。
-		const RING_GROWTH = 1.22;
-		const RING_COUNT = 12; // 最多向外画多少圈（超出屏幕的会自动跳过）
-		const RING_ALPHA = 0.38; // 线条不透明度
-		const ACCENT_RING = 2; // 第几条用示峰蓝（-1 关闭）
-		const FADE_OUTER = 0.5; // 外圈淡出比例（0=不淡，1=最外圈全透明）
+	if (win.__contourFieldState) {
+		win.__contourFieldState.onPageLoad();
+	} else {
+		(() => {
+			const CANVAS_ID = 'contour-field';
+			const HUD_ID = 'contour-hud';
+			const STORAGE_KEY = 'contour-motion';
 
-		// 融球半径（px）：距离场做一次盒式平滑，把折痕磨圆、让相邻笔画/行
-		// 自然融合成一体（融球感）。线性区不受影响 → 环距/等距性保持。
-		// 0 = 关掉（保留硬折角）；20 轻微、40 明显、60 强（默认）、80+ 会糊成整块。
-		const MERGE = 60;
+			// ---- 场与几何参数 ----
+			const RING_GAP = 24.0;
+			const RING_GROWTH = 1.18;
+			const RING_COUNT = 14;
+			const MERGE = 48;
+			const DCELL_TARGET = 8.5;
+			const MAX_CELLS = 28000;
+			const MEASURE_PAD = 360;
+			const BREATHE_AMP = 0.14;
+			const BREATHE_FREQ = 0.85; // rad/s in seconds-scale time
+			const CURSOR_POS_LERP = 0.22;
+			const CURSOR_AMP_LERP = 0.1;
+			const INF = 1e9;
+			const SCALE_RG8 = 32; // 1/32 px 精度，范围 [0, 2047.97] px
+			const INTERACTIVE_SEL =
+				'a, button, input, textarea, select, summary, pre, code, .fw, #contour-hud, .code-block-wrap';
 
-		const DCELL_TARGET = 10; // 距离场目标分辨率（px）：越小越细腻，越大越省
-		const MAX_CELLS = 20000; // 网格上限：屏幕很大时自动放宽分辨率，保证 60fps
-		// 重绘阈值（连续圈号单位）：呼吸相位变化小于该值就不重绘。
-		// 0.0015 圈 ≈ 亚像素（首环约 0.05px），视觉无差别，却省掉大量几何重建。
-		const REDRAW_EPS = 0.0015;
-		const BREATHE_AMP = 0.16; // 呼吸幅度（以 RING_GAP 为单位）
-		const BREATHE_FREQ = 1.2; // 呼吸速度
+			const TEXT_SEL =
+				'main h1, main h2, main h3, main h4, main h5, main h6, ' +
+				'main p, main li, main blockquote, main figcaption, main td, main th';
+			const BLOCK_SEL =
+				'main pre, main figure.diagram, main .katex-display, main img, ' +
+				'main .search-box, main .tag-cloud, main .fw';
+			const SKIP_TEXT_INSIDE = 'pre, figure.diagram, .katex-display, svg, .katex';
 
-		const CURSOR_LIFT = 45; // 鼠标处把距离拉近多少 px（隆起强度；30 原始、60+ 很顶）
-		const CURSOR_R = 140; // 鼠标影响半径（px，保持不变）
-		const CURSOR_POS_LERP = 0.2; // 位置跟随迟滞
-		const CURSOR_AMP_LERP = 0.08; // 出入淡入淡出
+			// ---- 渲染与生命周期状态 ----
+			let canvas: HTMLCanvasElement | null = null;
+			let hud: HTMLDivElement | null = null;
+			let hudElv: HTMLSpanElement | null = null;
+			let hudPos: HTMLSpanElement | null = null;
+			let hudToggle: HTMLButtonElement | null = null;
 
-		// 参与布字的元素（通用，不含容器/图片）：正文块级文字
-		const CONTENT_SEL =
-			'main h1, main h2, main h3, main h4, main h5, main h6, ' +
-			'main p, main li, main blockquote, main pre, main figcaption, main td';
-		const MEASURE_PAD = 320; // 视口外测量边距
+			let mode: 'webgl2' | '2d' | 'none' = 'none';
+			let gl: WebGL2RenderingContext | null = null;
+			let glProg: WebGLProgram | null = null;
+			let glVao: WebGLVertexArrayObject | null = null;
+			let glTex: WebGLTexture | null = null;
+			let glTexW = 0;
+			let glTexH = 0;
+			let uLoc: Record<string, WebGLUniformLocation | null> = {};
+			let ctx2d: CanvasRenderingContext2D | null = null;
 
-		// ============ 内部实现 ============
+			let w = 0;
+			let h = 0;
+			let dpr = 1;
+			let scrollX = 0;
+			let scrollY = 0;
+			let dcell = DCELL_TARGET;
+			let gw = 0;
+			let gh = 0;
+			let pad = 0;
+			let tw = 0;
+			let th = 0;
 
-		// marching squares：边编号 0=上 1=右 2=下 3=左
-		const CASES: Record<number, [number, number][]> = {
-			1: [[3, 0]], 2: [[0, 1]], 3: [[3, 1]], 4: [[1, 2]], 5: [[3, 0], [1, 2]],
-			6: [[0, 2]], 7: [[3, 2]], 8: [[2, 3]], 9: [[0, 2]], 10: [[0, 1], [2, 3]],
-			11: [[1, 2]], 12: [[3, 1]], 13: [[0, 1]], 14: [[3, 0]],
-		};
-		// 鞍点（b=5/10）的两种接法，用格子中心场值决定
-		const SADDLE_A: [number, number][] = [[3, 0], [1, 2]];
-		const SADDLE_B: [number, number][] = [[0, 1], [2, 3]];
-		const INF = 1e9; // 距离变换用的大数（有限值，避免 NaN）
-		const BUCKET_EPS = 0.0005; // 分桶查表的安全余量（圈号单位，约 0.02px）
+			// CPU EDT 工作缓冲
+			let distF = new Float32Array(0);
+			let distFull = new Float32Array(0);
+			let blurTmp = new Float32Array(0);
+			let distCrop = new Float32Array(0);
+			let texData = new Uint8Array(0);
+			let dtOut = new Float32Array(0);
+			let dtV = new Int32Array(0);
+			let dtZ = new Float32Array(0);
 
-		let canvas: HTMLCanvasElement | null = null;
-		let ctx: CanvasRenderingContext2D | null = null;
-		let w = 0;
-		let h = 0;
-		let raf = 0;
-		let bound = false;
-		let colors = { line: '#d5e0ea', tracer: '#99c2ff' };
-		let scrollX = 0;
-		let scrollY = 0;
-		let DCELL = DCELL_TARGET; // 实际分辨率（大屏自动放宽）
-		let needEnsure = true;
-		const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+			// 源元素测量
+			let textEls: HTMLElement[] = [];
+			let blockEls: HTMLElement[] = [];
+			let measured = new WeakSet<HTMLElement>();
+			let groups: SourceGroup[] = [];
+			let needEnsure = true;
+			let fieldDirty = true;
+			let needDraw = true;
+			let raf = 0;
+			let running = false;
+			let rebuildTimer = 0;
+			let mainObserver: ResizeObserver | null = null;
+			let domObserver: MutationObserver | null = null;
+			let observedMain: Element | null = null;
 
-		// 距离场网格
-		let gw = 0;
-		let gh = 0;
-		let dist = new Float32Array(0); // 到最近文字墨迹的距离（px）
-		let distF = new Float32Array(0); // 距离变换的输入/中间结果
-		let blurTmp = new Float32Array(0); // 盒式平滑的中转
-		let cellMin = new Float32Array(0);
-		let cellMax = new Float32Array(0);
-		let dtOut = new Float32Array(0);
-		let dtV = new Int32Array(0);
-		let dtZ = new Float32Array(0);
-
-		// 每帧把"可能被某条环穿过"的格子按环号分桶（计数排序），
-		// 这样每层只遍历自己那批格子，而不是全网格扫一遍。
-		let bucketOff = new Int32Array(0);
-		let bucketCount = new Int32Array(0);
-		let bucketFill = new Int32Array(0);
-		let bucketCells = new Int32Array(0);
-
-		// 文字墨迹：字格矩形（文档坐标）
-		interface Cell { x: number; y: number; w: number; h: number; }
-		interface Group { t: number; b: number; cells: Cell[]; }
-		let groups: Group[] = [];
-		let chosen: HTMLElement[] = [];
-
-		// 线段缓冲（逐层复用）
-		let segCap = 0;
-		let segX1 = new Float32Array(0);
-		let segY1 = new Float32Array(0);
-		let segX2 = new Float32Array(0);
-		let segY2 = new Float32Array(0);
-		let segStamp = new Int32Array(0);
-		// 端点邻接表：每个键一个链头，链上挂所有以该点为端点的线段。
-		// （等值线穿过格点时会有 3~4 条线段汇于同一键，单槽存储会覆盖 → 断链）
-		let segKey = new Int32Array(0); // 每条线段的两个端点键（2*segCap）
-		let linkNext = new Int32Array(0); // 邻接链的 next（2*segCap）
-		let keyHead = new Int32Array(0); // 键 → 链头 entry
-		let keyStamp = new Int32Array(0); // 键的有效标记（避免每层清空）
-		let serial = 0;
-
-		// 性能：脏标记与复用缓冲（避免每帧重建 / 分配）
-		let fieldDirty = true; // 距离场需要重建（滚动、鼠标、布局变化）
-		let lastPhase = NaN; // 上次绘制用的呼吸相位
-		let idxTab = new Float32Array(0); // 距离(px) → 连续圈号（替代逐格 Math.log）
-		let idxMaxD = 0;
-		let catCx: number[] = [];
-		let catCy: number[] = [];
-		let catSx: number[] = [];
-		let catSy: number[] = [];
-		let catKnots = new Float64Array(0);
-		let chainPx: number[] = [];
-		let chainPy: number[] = [];
-		let fwdX: number[] = [];
-		let fwdY: number[] = [];
-		let backX: number[] = [];
-		let backY: number[] = [];
-
-		const cursor = { x: -999, y: -999, tx: -999, ty: -999, amp: 0, targetAmp: 0, seen: false };
-		const fontCache = new Map<string, Map<string, number>>();
-		const fontFor = new Map<Element, string>();
-
-		function readColors() {
-			const cs = getComputedStyle(document.documentElement);
-			colors = {
-				line: cs.getPropertyValue('--line').trim() || '#d5e0ea',
-				tracer: cs.getPropertyValue('--accent-lighter').trim() || '#99c2ff',
+			// 光标与涟漪
+			const cursor = {
+				x: -999,
+				y: -999,
+				tx: -999,
+				ty: -999,
+				amp: 0,
+				targetAmp: 0,
+				seen: false,
 			};
-		}
+			const ripples: Ripple[] = [
+				{ x: 0, y: 0, start: -100, active: false },
+				{ x: 0, y: 0, start: -100, active: false },
+				{ x: 0, y: 0, start: -100, active: false },
+			];
+			let rippleIdx = 0;
+			const rippleUniform = new Float32Array(12);
 
-		function resize() {
-			if (!canvas || !ctx) return;
-			const dpr = Math.min(window.devicePixelRatio || 1, 2);
-			w = window.innerWidth;
-			h = window.innerHeight;
-			canvas.width = Math.round(w * dpr);
-			canvas.height = Math.round(h * dpr);
-			ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-			// 大屏自动放宽分辨率：网格数封顶，保证每帧成本稳定
-			DCELL = Math.max(DCELL_TARGET, Math.sqrt((w * h) / MAX_CELLS));
-			gw = Math.ceil(w / DCELL) + 1;
-			gh = Math.ceil(h / DCELL) + 1;
-			const n = gw * gh;
-			dist = new Float32Array(n);
-			distF = new Float32Array(n);
-			blurTmp = new Float32Array(n);
-			cellMin = new Float32Array(n);
-			cellMax = new Float32Array(n);
-			bucketOff = new Int32Array(RING_COUNT + 1);
-			bucketCount = new Int32Array(RING_COUNT);
-			bucketFill = new Int32Array(RING_COUNT);
-			bucketCells = new Int32Array(n);
-			const m = Math.max(gw, gh);
-			dtOut = new Float32Array(m);
-			dtV = new Int32Array(m);
-			dtZ = new Float32Array(m + 1);
-			keyHead = new Int32Array(3 * n); // 边 id / 格点 id 两种键
-			keyStamp = new Int32Array(3 * n);
-			serial = 0;
-			// 距离 → 连续圈号 的查找表（替代分桶时逐格的 Math.log）
-			idxMaxD = Math.ceil(Math.sqrt(w * w + h * h)) + 4;
-			idxTab = new Float32Array(idxMaxD + 2);
-			for (let d = 0; d <= idxMaxD + 1; d++) idxTab[d] = ringIndex(d);
-			fieldDirty = true;
-		}
+			// 动效偏好
+			const reducedMedia = window.matchMedia('(prefers-reduced-motion: reduce)');
+			let motionEnabled = readInitialMotion();
+			let phaseTime = 0;
+			let lastNow = 0;
+			let lastHudKey = '';
+			let staticPhase = 0.5;
 
-		// 收集通用文字元素；嵌套的子块（如 li 里的 p）被外层吞掉，避免重复布字
-		function rebuildSources() {
-			groups = [];
-			chosen = [];
-			const seen = new Set<Element>();
-			for (const el of document.querySelectorAll<HTMLElement>(CONTENT_SEL)) {
-				let dup = false;
-				for (let p = el.parentElement; p; p = p.parentElement) {
-					if (seen.has(p)) { dup = true; break; }
+			let palette: Palette = {
+				line: [0.77, 0.83, 0.89],
+				index: [0.48, 0.64, 0.83],
+				glow: [0.15, 0.39, 0.92],
+				tint: [0.86, 0.91, 0.97],
+				lineHex: '#c5d4e2',
+				indexHex: '#7ba3d4',
+				glowHex: '#2563eb',
+				isDark: false,
+			};
+
+			function readInitialMotion(): boolean {
+				try {
+					const saved = localStorage.getItem(STORAGE_KEY);
+					if (saved === 'on') return true;
+					if (saved === 'off') return false;
+				} catch {
+					// 忽略存储异常
 				}
-				if (dup) continue;
-				seen.add(el);
-				chosen.push(el);
+				return !reducedMedia.matches;
 			}
-			needEnsure = true;
-			fieldDirty = true;
-		}
 
-		// 字宽测量（canvas measureText 逐字缓存）：中文 1em、西文/空格按真实宽度
-		function charWidth(ch: string, font: string, fallback: number): number {
-			let m = fontCache.get(font);
-			if (!m) { m = new Map(); fontCache.set(font, m); }
-			let v = m.get(ch);
-			if (v === undefined) {
-				if (!ctx) v = fallback;
-				else {
-					ctx.save();
-					ctx.font = font;
-					v = ctx.measureText(ch).width;
-					ctx.restore();
+			function saveMotion(enabled: boolean) {
+				try {
+					localStorage.setItem(STORAGE_KEY, enabled ? 'on' : 'off');
+				} catch {
+					// 忽略存储异常
 				}
-				if (!(v > 0)) v = fallback;
-				m.set(ch, v);
 			}
-			return v;
-		}
 
-		function fontOf(el: Element): string {
-			let f = fontFor.get(el);
-			if (!f) {
-				const cs = getComputedStyle(el);
-				f = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-				fontFor.set(el, f);
-			}
-			return f;
-		}
-
-		// 把元素文字拆成"字格矩形"（文档坐标）：按渲染行盒 + 平均字宽均分。
-		// 这些矩形就是距离场的墨迹来源。
-		function measureElement(el: HTMLElement): Group | null {
-			const rect = el.getBoundingClientRect();
-			const docTop = rect.top + scrollY;
-			const docBottom = rect.bottom + scrollY;
-			if (docBottom < -MEASURE_PAD || docTop > h + MEASURE_PAD) return null;
-			const cells: Cell[] = [];
-			const range = document.createRange();
-			const font = fontOf(el);
-			const walk = (node: Node) => {
-				if (node.nodeType === Node.TEXT_NODE) {
-					const text = (node as Text).data;
-					if (!text.trim()) return;
-					const parent = node.parentElement;
-					if (!parent) return;
-					const pfont = parent === el ? font : fontOf(parent);
-					let total = 0, nch = 0;
-					for (const ch of text) {
-						if (ch === '\n' || ch === '\r' || ch === '\t') continue;
-						total += charWidth(ch, pfont, 16);
-						nch++;
+			function parseCssColor(raw: string, fallback: RGB): [RGB, string] {
+				const s = raw.trim();
+				if (!s) {
+					return [fallback, rgbToHex(fallback)];
+				}
+				if (s.startsWith('#')) {
+					let hex = s.slice(1);
+					if (hex.length === 3) {
+						hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
 					}
-					if (!nch || !(total > 0)) return;
-					const avg = total / nch;
-					range.setStart(node, 0);
-					range.setEnd(node, text.length);
-					const boxes = range.getClientRects();
-					for (let k = 0; k < boxes.length; k++) {
-						const bx = boxes[k];
-						if (bx.width < 1 || bx.height < 1) continue;
-						const n = Math.max(1, Math.round(bx.width / avg));
-						const step = bx.width / n;
-						const x0 = bx.left + scrollX;
-						const y0 = bx.top + scrollY;
-						for (let i = 0; i < n; i++) {
-							cells.push({ x: x0 + i * step, y: y0, w: step, h: bx.height });
+					if (hex.length === 6) {
+						const r = parseInt(hex.slice(0, 2), 16);
+						const g = parseInt(hex.slice(2, 4), 16);
+						const b = parseInt(hex.slice(4, 6), 16);
+						if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+							return [[r / 255, g / 255, b / 255], `#${hex}`];
 						}
 					}
-				} else if (node.nodeType === Node.ELEMENT_NODE) {
-					const tag = (node as Element).tagName;
-					if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
-					for (const c of node.childNodes) walk(c);
-				} else {
-					for (const c of node.childNodes) walk(c);
 				}
-			};
-			for (const c of el.childNodes) walk(c);
-			if (!cells.length) return null;
-			range.detach();
-			return { t: docTop, b: docBottom, cells };
-		}
-
-		// 滚动时增量补测进入视口的文字块
-		function ensureCoverage() {
-			for (const el of chosen) {
-				if ((el as HTMLElement & { _cfDone?: boolean })._cfDone) continue;
-				const g = measureElement(el);
-				if (!g) continue;
-				(el as HTMLElement & { _cfDone?: boolean })._cfDone = true;
-				groups.push(g);
-				fieldDirty = true;
-			}
-		}
-
-		function updateField(t: number) {
-			const ox = cursor.x, oy = cursor.y, oa = cursor.amp;
-			cursor.x += (cursor.tx - cursor.x) * CURSOR_POS_LERP;
-			cursor.y += (cursor.ty - cursor.y) * CURSOR_POS_LERP;
-			cursor.amp += (cursor.targetAmp - cursor.amp) * CURSOR_AMP_LERP;
-			// 指数衰减永远不会精确收敛：低于阈值就吸附，避免无休止重建距离场
-			if (Math.abs(cursor.tx - cursor.x) < 0.03) cursor.x = cursor.tx;
-			if (Math.abs(cursor.ty - cursor.y) < 0.03) cursor.y = cursor.ty;
-			if (Math.abs(cursor.targetAmp - cursor.amp) < 0.002) cursor.amp = cursor.targetAmp;
-			if (
-				Math.abs(cursor.x - ox) > 0.02 || Math.abs(cursor.y - oy) > 0.02 ||
-				Math.abs(cursor.amp - oa) > 0.001
-			) {
-				fieldDirty = true;
-			}
-		}
-
-		// 一维平方距离变换（Felzenszwalb & Huttenlocher 2012，精确 O(n)）。
-		// stride 版：直接在二维数组上按行/列取样，省掉两次整块拷贝。
-		function dt1d(
-			f: Float32Array, n: number, stride: number, off: number,
-			out: Float32Array, v: Int32Array, z: Float32Array,
-		) {
-			let k = 0;
-			v[0] = 0;
-			z[0] = -INF;
-			z[1] = INF;
-			for (let q = 1; q < n; q++) {
-				const fq = f[off + q * stride];
-				let s = (fq + q * q - (f[v[k] * stride + off] + v[k] * v[k])) / (2 * q - 2 * v[k]);
-				while (s <= z[k]) {
-					k--;
-					s = (fq + q * q - (f[v[k] * stride + off] + v[k] * v[k])) / (2 * q - 2 * v[k]);
-				}
-				k++;
-				v[k] = q;
-				z[k] = s;
-				z[k + 1] = INF;
-			}
-			k = 0;
-			for (let q = 0; q < n; q++) {
-				while (z[k + 1] < q) k++;
-				const d = q - v[k];
-				out[q] = d * d + f[v[k] * stride + off];
-			}
-		}
-
-		// 可分离盒式平滑（滑窗，O(N)），用于距离场融球化
-		function boxBlurH(src: Float32Array, dst: Float32Array, r: number) {
-			const win = 2 * r + 1;
-			for (let j = 0; j < gh; j++) {
-				const row = j * gw;
-				let sum = 0;
-				for (let k = -r; k <= r; k++) {
-					sum += src[row + Math.max(0, Math.min(gw - 1, k))];
-				}
-				for (let i = 0; i < gw; i++) {
-					dst[row + i] = sum / win;
-					const out = Math.max(0, Math.min(gw - 1, i - r));
-					const inc = Math.max(0, Math.min(gw - 1, i + r + 1));
-					sum += src[row + inc] - src[row + out];
-				}
-			}
-		}
-
-		function boxBlurV(src: Float32Array, dst: Float32Array, r: number) {
-			const win = 2 * r + 1;
-			for (let i = 0; i < gw; i++) {
-				let sum = 0;
-				for (let k = -r; k <= r; k++) {
-					sum += src[Math.max(0, Math.min(gh - 1, k)) * gw + i];
-				}
-				for (let j = 0; j < gh; j++) {
-					dst[j * gw + i] = sum / win;
-					const out = Math.max(0, Math.min(gh - 1, j - r)) * gw + i;
-					const inc = Math.max(0, Math.min(gh - 1, j + r + 1)) * gw + i;
-					sum += src[inc] - src[out];
-				}
-			}
-		}
-
-		// 生成距离场：墨迹栅格化 → 二维精确欧氏距离变换 → 融球平滑 → 鼠标隆起
-		function buildDistance() {
-			const n = gw * gh;
-			const f = distF;
-			f.fill(INF);
-			// 1) 文字墨迹栅格化（视口坐标）
-			for (const g of groups) {
-				if (g.b < scrollY - MEASURE_PAD || g.t > scrollY + h + MEASURE_PAD) continue;
-				for (const c of g.cells) {
-					const x0 = c.x - scrollX;
-					const y0 = c.y - scrollY;
-					if (x0 > w + DCELL || y0 > h + DCELL || x0 + c.w < -DCELL || y0 + c.h < -DCELL) continue;
-					const i0 = Math.max(0, Math.floor(x0 / DCELL));
-					const i1 = Math.min(gw - 1, Math.ceil((x0 + c.w) / DCELL));
-					const j0 = Math.max(0, Math.floor(y0 / DCELL));
-					const j1 = Math.min(gh - 1, Math.ceil((y0 + c.h) / DCELL));
-					for (let j = j0; j <= j1; j++) {
-						const row = j * gw;
-						for (let i = i0; i <= i1; i++) f[row + i] = 0;
+				const m = s.match(/rgba?\(([^)]+)\)/i);
+				if (m) {
+					const parts = m[1].split(/[,\s/]+/).filter(Boolean).map(Number);
+					if (parts.length >= 3 && parts.slice(0, 3).every((v) => !Number.isNaN(v))) {
+						const rgb: RGB = [parts[0] / 255, parts[1] / 255, parts[2] / 255];
+						return [rgb, rgbToHex(rgb)];
 					}
 				}
+				return [fallback, rgbToHex(fallback)];
 			}
-			// 2) 二维精确欧氏距离变换（先逐行、再逐列，stride 直采不拷贝）
-			for (let j = 0; j < gh; j++) {
-				const off = j * gw;
-				dt1d(f, gw, 1, off, dtOut, dtV, dtZ);
-				for (let i = 0; i < gw; i++) f[off + i] = dtOut[i];
-			}
-			for (let i = 0; i < gw; i++) {
-				dt1d(f, gh, gw, i, dtOut, dtV, dtZ);
-				for (let j = 0; j < gh; j++) f[j * gw + i] = dtOut[j];
-			}
-			// 3) 换算成像素距离；顺带叠一个极小抖动（消除轴对齐墨迹的精确等值简并，
-			//    视觉无影响，但让 marching squares 不再出现退化边）
-			for (let k = 0; k < n; k++) dist[k] = Math.sqrt(f[k]) * DCELL + (k % 61) * 1e-7;
-			// 4) 融球平滑：盒式模糊距离场。线性区模糊后仍是线性（等距不变），
-			//    只在折痕处把尖角磨圆 → 相邻笔画/行自然融合，消除方正感。
-			const rBlur = MERGE > 0 ? Math.max(1, Math.round(MERGE / DCELL)) : 0;
-			if (rBlur > 0) {
-				boxBlurH(dist, blurTmp, rBlur);
-				boxBlurV(blurTmp, dist, rBlur);
-			}
-			// 5) 鼠标隆起：指针附近把距离拉近（地形鼓起）
-			if (cursor.amp > 0.01 && cursor.x > -900) {
-				const R = CURSOR_R;
-				const lift = CURSOR_LIFT * cursor.amp;
-				const i0 = Math.max(0, Math.floor((cursor.x - R) / DCELL));
-				const i1 = Math.min(gw - 1, Math.ceil((cursor.x + R) / DCELL));
-				const j0 = Math.max(0, Math.floor((cursor.y - R) / DCELL));
-				const j1 = Math.min(gh - 1, Math.ceil((cursor.y + R) / DCELL));
-				for (let j = j0; j <= j1; j++) {
-					const dy = j * DCELL - cursor.y;
-					const row = j * gw;
-					for (let i = i0; i <= i1; i++) {
-						const dx = i * DCELL - cursor.x;
-						const dc = Math.sqrt(dx * dx + dy * dy);
-						if (dc >= R) continue;
-						const u = 1 - dc / R;
-						dist[row + i] -= lift * u * u;
-					}
-				}
-			}
-			// 6) 每格角点的最小/最大值（供等值线快速剔除）
-			for (let j = 0; j < gh - 1; j++) {
-				const row = j * gw;
-				for (let i = 0; i < gw - 1; i++) {
-					const a = dist[row + i];
-					const b = dist[row + i + 1];
-					const c = dist[row + gw + i + 1];
-					const d = dist[row + gw + i];
-					let mn = a, mx = a;
-					if (b < mn) mn = b; else if (b > mx) mx = b;
-					if (c < mn) mn = c; else if (c > mx) mx = c;
-					if (d < mn) mn = d; else if (d > mx) mx = d;
-					cellMin[row + i] = mn;
-					cellMax[row + i] = mx;
-				}
-			}
-		}
 
-		function ensureSegCap(need: number) {
-			if (need <= segCap) return;
-			let cap = segCap > 0 ? segCap : 1024;
-			while (cap < need) cap *= 2;
-			const x1 = new Float32Array(cap), y1 = new Float32Array(cap);
-			const x2 = new Float32Array(cap), y2 = new Float32Array(cap);
-			const st = new Int32Array(cap);
-			const sk = new Int32Array(cap * 2), ln = new Int32Array(cap * 2);
-			x1.set(segX1); y1.set(segY1); x2.set(segX2); y2.set(segY2);
-			st.set(segStamp);
-			sk.set(segKey); ln.set(linkNext);
-			segX1 = x1; segY1 = y1; segX2 = x2; segY2 = y2;
-			segStamp = st; segKey = sk; linkNext = ln;
-			segCap = cap;
-		}
+			function rgbToHex(c: RGB): string {
+				const h2 = (v: number) =>
+					Math.max(0, Math.min(255, Math.round(v * 255)))
+						.toString(16)
+						.padStart(2, '0');
+				return `#${h2(c[0])}${h2(c[1])}${h2(c[2])}`;
+			}
 
-		// 边 id：水平边（行 j、列 i→i+1）= (j*gw+i)*2；垂直边（列 i、行 j→j+1）= (j*gw+i)*2+1
-		// 相邻格子共用同一条边 → 同一个 id，串链时无需比较浮点坐标。
-		function edgeId(i: number, j: number, e: number): number {
-			if (e === 0) return (j * gw + i) * 2;
-			if (e === 1) return (j * gw + i + 1) * 2 + 1;
-			if (e === 2) return ((j + 1) * gw + i) * 2;
-			return (j * gw + i) * 2 + 1;
-		}
-
-		// 端点键：正常交点用"边 id"；若交点正好落在格点上（等值线穿过格点，
-		// 相邻格子可能把它算在各自的另一条边上），则统一改用"格点 id"，
-		// 这样四个方向都能接上，不会断链。
-		function endpointKey(i: number, j: number, e: number, x: number, y: number): number {
-			const gx = Math.round(x / DCELL);
-			const gy = Math.round(y / DCELL);
-			if (Math.abs(x - gx * DCELL) < 0.02 && Math.abs(y - gy * DCELL) < 0.02) {
-				return 2 * gw * gh + gy * gw + gx;
-			}
-			return edgeId(i, j, e);
-		}
-
-		// 边上的等值点（线性插值），返回 [x,y] 或 null。
-		// 对 tt 做微小容差与钳制：浮点误差/退化边不会再漏掉线段（断链的来源之一）。
-		function edgePoint(
-			e: number, x0: number, y0: number,
-			vTL: number, vTR: number, vBR: number, vBL: number, level: number,
-		): [number, number] | null {
-			let a: number, b: number, px: number, py: number, dx: number, dy: number;
-			switch (e) {
-				case 0: a = vTL; b = vTR; px = x0; py = y0; dx = DCELL; dy = 0; break;
-				case 1: a = vTR; b = vBR; px = x0 + DCELL; py = y0; dx = 0; dy = DCELL; break;
-				case 2: a = vBL; b = vBR; px = x0; py = y0 + DCELL; dx = DCELL; dy = 0; break;
-				default: a = vTL; b = vBL; px = x0; py = y0; dx = 0; dy = DCELL; break;
-			}
-			const d = b - a;
-			if (Math.abs(d) < 1e-12) {
-				// 两端点等值：整条边都贴着等值线，取中点当作交点
-				if (Math.abs(a - level) < 1e-6) return [px + dx * 0.5, py + dy * 0.5];
-				return null;
-			}
-			let tt = (level - a) / d;
-			if (tt < -1e-6 || tt > 1 + 1e-6) return null;
-			if (tt < 0) tt = 0;
-			else if (tt > 1) tt = 1;
-			return [px + dx * tt, py + dy * tt];
-		}
-
-		// ---- 向心 Catmull-Rom（centripetal α=1/2）→ 三次贝塞尔描边 ----
-		// 均匀参数化在采样点疏密不均时会过冲、出尖点；向心参数化可避免，
-		// 且曲线严格穿过每个等值采样点。
-		function strokeCatmull(px: number[], py: number[], closed: boolean) {
-			const c = ctx!;
-			// 去掉相邻重复点（复用缓冲，避免每帧分配）
-			const cx = catCx;
-			const cy = catCy;
-			cx.length = 0;
-			cy.length = 0;
-			for (let i = 0; i < px.length; i++) {
-				const m = cx.length;
-				if (m && Math.abs(px[i] - cx[m - 1]) < 1e-6 && Math.abs(py[i] - cy[m - 1]) < 1e-6) continue;
-				cx.push(px[i]);
-				cy.push(py[i]);
-			}
-			const n = cx.length;
-			if (n < 2) return;
-			if (n === 2) {
-				c.beginPath();
-				c.moveTo(cx[0], cy[0]);
-				c.lineTo(cx[1], cy[1]);
-				c.stroke();
-				return;
-			}
-			const sx = catSx;
-			const sy = catSy;
-			sx.length = 0;
-			sy.length = 0;
-			const push = (k: number) => {
-				const idx = closed ? ((k % n) + n) % n : Math.max(0, Math.min(n - 1, k));
-				sx.push(cx[idx]);
-				sy.push(cy[idx]);
-			};
-			for (let k = closed ? -2 : 0; k < (closed ? n + 2 : n); k++) push(k);
-			const m = sx.length;
-			if (catKnots.length < m) catKnots = new Float64Array(m + 256);
-			const knots = catKnots;
-			knots[0] = 0;
-			for (let i = 1; i < m; i++) {
-				const d = Math.hypot(sx[i] - sx[i - 1], sy[i] - sy[i - 1]);
-				knots[i] = knots[i - 1] + Math.sqrt(Math.max(d, 1e-4));
-			}
-			const startI = closed ? 2 : 0;
-			const endI = closed ? m - 3 : m - 2;
-			c.beginPath();
-			c.moveTo(sx[startI], sy[startI]);
-			for (let i = startI; i <= endI; i++) {
-				const x0 = sx[i - 1], y0 = sy[i - 1];
-				const x1 = sx[i], y1 = sy[i];
-				const x2 = sx[i + 1], y2 = sy[i + 1];
-				const x3 = sx[i + 2], y3 = sy[i + 2];
-				const t0 = knots[i - 1], t1 = knots[i], t2 = knots[i + 1], t3 = knots[i + 2];
-				const dt1 = t1 - t0, dt2 = t2 - t1, dt3 = t3 - t2;
-				const dt02 = t2 - t0, dt13 = t3 - t1;
-				const m1x = (x1 - x0) / dt1 - (x2 - x0) / dt02 + (x2 - x1) / dt2;
-				const m1y = (y1 - y0) / dt1 - (y2 - y0) / dt02 + (y2 - y1) / dt2;
-				const m2x = (x2 - x1) / dt2 - (x3 - x1) / dt13 + (x3 - x2) / dt3;
-				const m2y = (y2 - y1) / dt2 - (y3 - y1) / dt13 + (y3 - y2) / dt3;
-				const k = dt2 / 3;
-				c.bezierCurveTo(
-					x1 + m1x * k, y1 + m1y * k,
-					x2 - m2x * k, y2 - m2y * k,
-					x2, y2,
+			function readPalette() {
+				const root = document.documentElement;
+				const isDark = root.classList.contains('dark');
+				const cs = getComputedStyle(root);
+				const [line, lineHex] = parseCssColor(
+					cs.getPropertyValue('--contour-line') || cs.getPropertyValue('--line'),
+					isDark ? [0.12, 0.16, 0.22] : [0.77, 0.83, 0.89],
 				);
+				const [index, indexHex] = parseCssColor(
+					cs.getPropertyValue('--contour-index') || cs.getPropertyValue('--accent-light'),
+					isDark ? [0.22, 0.35, 0.52] : [0.48, 0.64, 0.83],
+				);
+				const [glow, glowHex] = parseCssColor(
+					cs.getPropertyValue('--contour-glow') || cs.getPropertyValue('--accent'),
+					isDark ? [0.39, 0.64, 1.0] : [0.15, 0.39, 0.92],
+				);
+				const [tint] = parseCssColor(
+					cs.getPropertyValue('--contour-tint') || cs.getPropertyValue('--bg-subtle'),
+					isDark ? [0.06, 0.11, 0.19] : [0.86, 0.91, 0.97],
+				);
+				palette = { line, index, glow, tint, lineHex, indexHex, glowHex, isDark };
+				needDraw = true;
 			}
-			if (closed) c.closePath();
-			c.stroke();
-		}
 
-		// 第 k 圈（k 可为小数，含呼吸相位）到文字的距离。
-		// 几何级数：间距 = RING_GAP · GROWTH^k，越往外越疏（GROWTH=1 时退化为等距）。
-		function ringDist(k: number): number {
-			if (RING_GROWTH === 1) return RING_GAP * k;
-			return (RING_GAP * (Math.pow(RING_GROWTH, k) - 1)) / (RING_GROWTH - 1);
-		}
-		// ringDist 的反函数：距离 → 连续圈号（分桶用）
-		function ringIndex(d: number): number {
-			if (RING_GROWTH === 1) return d / RING_GAP;
-			return Math.log(1 + (d * (RING_GROWTH - 1)) / RING_GAP) / Math.log(RING_GROWTH);
-		}
+			// ---- WebGL2 着色器 ----
+			const VERT_SRC = `#version 300 es
+void main() {
+	vec2 p = vec2(
+		gl_VertexID == 1 ? 3.0 : -1.0,
+		gl_VertexID == 2 ? 3.0 : -1.0
+	);
+	gl_Position = vec4(p, 0.0, 1.0);
+}
+`;
 
-		// 把格子按"可能穿过的环号"分桶（计数排序，两遍 O(网格)）。
-		// 圈号用查找表取（idxTab），逐格只做两次数组访问，没有 log。
-		// 取整方向朝保守侧（下界 floor、上界 ceil），只会多算不会漏环。
-		// 距离 → 连续圈号：查表 + 线性插值（替代逐格 Math.log）。
-		// 插值误差 ~1e-4 圈，分桶时再留 BUCKET_EPS 余量，既不漏环也几乎不多算。
-		function idxOf(d: number): number {
-			if (d <= 0) return 0;
-			const i = d | 0; // floor（d≥0）
-			if (i >= idxMaxD) return idxTab[idxMaxD];
-			return idxTab[i] + (idxTab[i + 1] - idxTab[i]) * (d - i);
-		}
+			const FRAG_SRC = `#version 300 es
+precision highp float;
 
-		function bucketByRing(phase: number) {
-			const shift = 0.5 + phase; // 圈号到距离的偏移（含呼吸）
-			bucketCount.fill(0);
-			for (let j = 0; j < gh - 1; j++) {
-				const row = j * gw;
-				for (let i = 0; i < gw - 1; i++) {
-					const idx = row + i;
-					let k0 = Math.ceil(idxOf(cellMin[idx]) - shift - BUCKET_EPS);
-					let k1 = Math.floor(idxOf(cellMax[idx]) - shift + BUCKET_EPS);
-					if (k0 < 0) k0 = 0;
-					if (k1 > RING_COUNT - 1) k1 = RING_COUNT - 1;
-					for (let k = k0; k <= k1; k++) bucketCount[k]++;
-				}
-			}
-			bucketOff[0] = 0;
-			for (let k = 0; k < RING_COUNT; k++) {
-				bucketOff[k + 1] = bucketOff[k] + bucketCount[k];
-				bucketFill[k] = bucketOff[k];
-			}
-			for (let j = 0; j < gh - 1; j++) {
-				const row = j * gw;
-				for (let i = 0; i < gw - 1; i++) {
-					const idx = row + i;
-					let k0 = Math.ceil(idxOf(cellMin[idx]) - shift - BUCKET_EPS);
-					let k1 = Math.floor(idxOf(cellMax[idx]) - shift + BUCKET_EPS);
-					if (k0 < 0) k0 = 0;
-					if (k1 > RING_COUNT - 1) k1 = RING_COUNT - 1;
-					for (let k = k0; k <= k1; k++) bucketCells[bucketFill[k]++] = idx;
-				}
-			}
-		}
+uniform sampler2D u_dist;
+uniform ivec2 u_grid;
+uniform vec2 u_res;
+uniform float u_dpr;
+uniform float u_dcell;
+uniform float u_phase;
+uniform vec2 u_cursor;
+uniform float u_cursorAmp;
+uniform vec4 u_ripples[3];
+uniform vec3 u_lineColor;
+uniform vec3 u_indexColor;
+uniform vec3 u_glowColor;
+uniform vec3 u_tintColor;
+uniform float u_lineAlpha;
+uniform float u_indexAlpha;
+uniform float u_tintAlpha;
 
-		// 抽取并描画一条等值线：采样 → 串链（边 id 相邻即相连）→ 样条描边
-		function traceRing(ring: number, level: number) {
-			serial++;
-			let nseg = 0;
-			const from = bucketOff[ring];
-			const to = bucketOff[ring + 1];
-			for (let b = from; b < to; b++) {
-				const idx = bucketCells[b];
-				const i = idx % gw;
-				const j = (idx - i) / gw;
-				const x0 = i * DCELL;
-				const y0 = j * DCELL;
-				const vTL = dist[idx];
-				const vTR = dist[idx + 1];
-				const vBR = dist[idx + gw + 1];
-				const vBL = dist[idx + gw];
-				const bmask =
-					(vTL > level ? 1 : 0) | (vTR > level ? 2 : 0) |
-					(vBR > level ? 4 : 0) | (vBL > level ? 8 : 0);
-				if (bmask === 0 || bmask === 15) continue;
-				let edges: [number, number][] | undefined = CASES[bmask];
-				if (bmask === 5 || bmask === 10) {
-					const above = (vTL + vTR + vBR + vBL) * 0.25 > level;
-					edges = bmask === 5
-						? (above ? SADDLE_B : SADDLE_A)
-						: (above ? SADDLE_A : SADDLE_B);
+out vec4 outColor;
+
+float fetchDist(ivec2 c) {
+	ivec2 cc = clamp(c, ivec2(0), u_grid - 1);
+	vec2 rg = texelFetch(u_dist, cc, 0).rg;
+	return (rg.r * 255.0 * 256.0 + rg.g * 255.0) / 32.0;
+}
+
+vec4 bsplineWeights(float t) {
+	float t2 = t * t;
+	float t3 = t2 * t;
+	float it = 1.0 - t;
+	float w0 = (it * it * it) / 6.0;
+	float w1 = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0;
+	float w2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0;
+	float w3 = t3 / 6.0;
+	return vec4(w0, w1, w2, w3);
+}
+
+float sampleBSpline(vec2 g) {
+	vec2 base = floor(g);
+	vec2 f = g - base;
+	vec4 wx = bsplineWeights(f.x);
+	vec4 wy = bsplineWeights(f.y);
+	ivec2 ib = ivec2(base);
+
+	float acc = 0.0;
+	for (int j = -1; j <= 2; j++) {
+		float row =
+			fetchDist(ib + ivec2(-1, j)) * wx.x +
+			fetchDist(ib + ivec2( 0, j)) * wx.y +
+			fetchDist(ib + ivec2( 1, j)) * wx.z +
+			fetchDist(ib + ivec2( 2, j)) * wx.w;
+		float wyv = j == -1 ? wy.x : (j == 0 ? wy.y : (j == 1 ? wy.z : wy.w));
+		acc += row * wyv;
+	}
+	return acc;
+}
+
+void main() {
+	// 顶左原点 CSS 像素坐标（匹配 DOM 与 EDT 纹理）
+	vec2 p = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y) / u_dpr;
+	float d = sampleBSpline(p / u_dcell);
+
+	// 光标柔和隆起与局部聚光提亮
+	float rc = length(p - u_cursor);
+	float uc = clamp(1.0 - rc / 175.0, 0.0, 1.0);
+	float sc = uc * uc * (3.0 - 2.0 * uc);
+	float dEff = d - u_cursorAmp * 34.0 * sc * smoothstep(0.0, 14.0, d);
+	float spot = u_cursorAmp * exp(-(rc * rc) / (2.0 * 165.0 * 165.0));
+
+	// 点击涟漪（最多 3 个并发）
+	float rippleGlow = 0.0;
+	for (int i = 0; i < 3; i++) {
+		vec4 rp = u_ripples[i];
+		if (rp.w < 0.5) continue;
+		float age = rp.z;
+		if (age < 0.0 || age > 1.45) continue;
+		float r = length(p - rp.xy);
+		float rw = age * 340.0;
+		float dr = r - rw;
+		float fadeIn = smoothstep(0.0, 0.08, age);
+		float fadeOut = 1.0 - smoothstep(0.3, 1.4, age);
+		float env = fadeIn * fadeOut * exp(-(dr * dr) / (2.0 * 38.0 * 38.0));
+		dEff -= 12.0 * env * sin(dr * 0.085) * smoothstep(0.0, 14.0, d);
+		rippleGlow += 0.55 * env;
+	}
+
+	// 几何级数环号 k
+	const float RING_GAP = 24.0;
+	const float RING_GROWTH = 1.18;
+	float k = log(1.0 + max(0.0, dEff) * (RING_GROWTH - 1.0) / RING_GAP) / log(RING_GROWTH)
+		- (0.5 + u_phase);
+
+	float ringId = floor(k + 0.5);
+	float fw = max(fwidth(k), 1e-4);
+	float pxDist = abs(k - ringId) / fw;
+
+	// 计曲线（Index Contours）：第 1, 5, 9, 13 圈
+	bool isIndex = (ringId >= 0.5) && (mod(ringId + 3.0, 4.0) < 0.5);
+	float halfW = isIndex ? 0.65 : 0.44;
+	float lineMask = 1.0 - smoothstep(halfW - 0.45, halfW + 0.55, pxDist);
+	float validMask = smoothstep(5.0, 12.0, dEff) * (1.0 - smoothstep(10.5, 14.5, ringId));
+	float outerFade = 1.0 - 0.55 * clamp(ringId / 13.0, 0.0, 1.0);
+
+	// 近峰高程微着
+	float peakMask = (1.0 - smoothstep(10.0, 88.0, dEff)) * smoothstep(2.0, 14.0, dEff);
+	float tintA = peakMask * u_tintAlpha;
+
+	// 线条颜色与透明度
+	float glowMix = clamp(spot * 0.85 + rippleGlow, 0.0, 1.0);
+	vec3 baseLine = isIndex ? u_indexColor : u_lineColor;
+	vec3 lineRgb = mix(baseLine, u_glowColor, glowMix);
+	float lineA = (isIndex ? u_indexAlpha : u_lineAlpha)
+		* outerFade
+		* (1.0 + spot * 0.7 + rippleGlow * 0.8)
+		* lineMask
+		* validMask;
+	lineA = clamp(lineA, 0.0, 1.0);
+
+	// line over tint，输出预乘 alpha
+	float outA = lineA + tintA * (1.0 - lineA);
+	vec3 outRgbPremul = lineRgb * lineA + u_tintColor * tintA * (1.0 - lineA);
+	outColor = vec4(outRgbPremul, outA);
+}
+`;
+
+			function compileShader(context: WebGL2RenderingContext, type: number, src: string): WebGLShader | null {
+				const sh = context.createShader(type);
+				if (!sh) return null;
+				context.shaderSource(sh, src);
+				context.compileShader(sh);
+				if (!context.getShaderParameter(sh, context.COMPILE_STATUS)) {
+					console.warn('[ContourField] shader compile error:', context.getShaderInfoLog(sh));
+					context.deleteShader(sh);
+					return null;
 				}
-				if (!edges) continue;
-				for (const [eA, eB] of edges) {
-					const p1 = edgePoint(eA, x0, y0, vTL, vTR, vBR, vBL, level);
-					if (!p1) continue;
-					const p2 = edgePoint(eB, x0, y0, vTL, vTR, vBR, vBL, level);
-					if (!p2) continue;
-					if (p1[0] === p2[0] && p1[1] === p2[1]) continue;
-					ensureSegCap(nseg + 1);
-					const k = nseg++;
-					segX1[k] = p1[0]; segY1[k] = p1[1];
-					segX2[k] = p2[0]; segY2[k] = p2[1];
-					const id1 = endpointKey(i, j, eA, p1[0], p1[1]);
-					const id2 = endpointKey(i, j, eB, p2[0], p2[1]);
-					// 把两个端点挂进邻接表（链头插入）
-					const entry0 = 2 * k, entry1 = 2 * k + 1;
-					segKey[entry0] = id1;
-					segKey[entry1] = id2;
-					linkNext[entry0] = keyStamp[id1] === serial ? keyHead[id1] : -1;
-					keyHead[id1] = entry0;
-					keyStamp[id1] = serial;
-					linkNext[entry1] = keyStamp[id2] === serial ? keyHead[id2] : -1;
-					keyHead[id2] = entry1;
-					keyStamp[id2] = serial;
-				}
+				return sh;
 			}
-			if (!nseg) return;
-			// 从某条线段出发沿邻接表前进；返回停下的端点键
-			// （若停在出发线段的另一端键上，说明闭合成环）
-			const walk = (seg: number, exitKey: number, outX: number[], outY: number[]): number => {
-				let cur = seg;
-				let key = exitKey;
-				let guard = nseg + 1;
-				while (guard-- > 0) {
-					let entry = -1;
-					if (keyStamp[key] === serial) {
-						for (let e = keyHead[key]; e !== -1; e = linkNext[e]) {
-							const sid = e >> 1;
-							if (sid !== cur && segStamp[sid] !== serial) { entry = e; break; }
+
+			function initWebGL2(): boolean {
+				if (!canvas) return false;
+				let context: WebGL2RenderingContext | null = null;
+				try {
+					context = canvas.getContext('webgl2', {
+						alpha: true,
+						antialias: false,
+						premultipliedAlpha: true,
+						depth: false,
+						stencil: false,
+						preserveDrawingBuffer: false,
+					});
+				} catch {
+					return false;
+				}
+				if (!context) return false;
+
+				const vs = compileShader(context, context.VERTEX_SHADER, VERT_SRC);
+				const fs = compileShader(context, context.FRAGMENT_SHADER, FRAG_SRC);
+				if (!vs || !fs) {
+					if (vs) context.deleteShader(vs);
+					if (fs) context.deleteShader(fs);
+					return false;
+				}
+				const prog = context.createProgram();
+				if (!prog) {
+					context.deleteShader(vs);
+					context.deleteShader(fs);
+					return false;
+				}
+				context.attachShader(prog, vs);
+				context.attachShader(prog, fs);
+				context.linkProgram(prog);
+				context.deleteShader(vs);
+				context.deleteShader(fs);
+				if (!context.getProgramParameter(prog, context.LINK_STATUS)) {
+					console.warn('[ContourField] program link error:', context.getProgramInfoLog(prog));
+					context.deleteProgram(prog);
+					return false;
+				}
+
+				const vao = context.createVertexArray();
+				const tex = context.createTexture();
+				if (!vao || !tex) {
+					if (vao) context.deleteVertexArray(vao);
+					if (tex) context.deleteTexture(tex);
+					context.deleteProgram(prog);
+					return false;
+				}
+
+				context.bindTexture(context.TEXTURE_2D, tex);
+				context.texParameteri(context.TEXTURE_2D, context.TEXTURE_MIN_FILTER, context.NEAREST);
+				context.texParameteri(context.TEXTURE_2D, context.TEXTURE_MAG_FILTER, context.NEAREST);
+				context.texParameteri(context.TEXTURE_2D, context.TEXTURE_WRAP_S, context.CLAMP_TO_EDGE);
+				context.texParameteri(context.TEXTURE_2D, context.TEXTURE_WRAP_T, context.CLAMP_TO_EDGE);
+				context.disable(context.BLEND);
+				context.disable(context.DEPTH_TEST);
+
+				gl = context;
+				glProg = prog;
+				glVao = vao;
+				glTex = tex;
+				glTexW = 0;
+				glTexH = 0;
+				uLoc = {
+					u_dist: context.getUniformLocation(prog, 'u_dist'),
+					u_grid: context.getUniformLocation(prog, 'u_grid'),
+					u_res: context.getUniformLocation(prog, 'u_res'),
+					u_dpr: context.getUniformLocation(prog, 'u_dpr'),
+					u_dcell: context.getUniformLocation(prog, 'u_dcell'),
+					u_phase: context.getUniformLocation(prog, 'u_phase'),
+					u_cursor: context.getUniformLocation(prog, 'u_cursor'),
+					u_cursorAmp: context.getUniformLocation(prog, 'u_cursorAmp'),
+					u_ripples: context.getUniformLocation(prog, 'u_ripples'),
+					u_lineColor: context.getUniformLocation(prog, 'u_lineColor'),
+					u_indexColor: context.getUniformLocation(prog, 'u_indexColor'),
+					u_glowColor: context.getUniformLocation(prog, 'u_glowColor'),
+					u_tintColor: context.getUniformLocation(prog, 'u_tintColor'),
+					u_lineAlpha: context.getUniformLocation(prog, 'u_lineAlpha'),
+					u_indexAlpha: context.getUniformLocation(prog, 'u_indexAlpha'),
+					u_tintAlpha: context.getUniformLocation(prog, 'u_tintAlpha'),
+				};
+				mode = 'webgl2';
+				return true;
+			}
+
+			function initCanvas2D(): boolean {
+				if (!canvas) return false;
+				const c = canvas.getContext('2d');
+				if (!c) return false;
+				ctx2d = c;
+				mode = '2d';
+				return true;
+			}
+
+			function createCanvasElement(): HTMLCanvasElement {
+				const el = document.createElement('canvas');
+				el.id = CANVAS_ID;
+				el.setAttribute('aria-hidden', 'true');
+				el.style.position = 'fixed';
+				el.style.inset = '0';
+				el.style.width = '100%';
+				el.style.height = '100%';
+				el.style.pointerEvents = 'none';
+				el.style.zIndex = '-1';
+				el.addEventListener('webglcontextlost', (e) => {
+					e.preventDefault();
+					if (mode === 'webgl2') {
+						gl = null;
+						glProg = null;
+						glVao = null;
+						glTex = null;
+						glTexW = 0;
+						glTexH = 0;
+						mode = 'none';
+						if (!canvas) return;
+						// 重新创建干净的 canvas 降级到 2D
+						const fallback = createCanvasElement();
+						canvas.replaceWith(fallback);
+						canvas = fallback;
+						if (initCanvas2D()) {
+							resize();
+							fieldDirty = true;
+							needDraw = true;
+							wake();
 						}
 					}
-					if (entry < 0) return key; // 开放端点（或闭合回到起点）
-					const sid = entry >> 1;
-					segStamp[sid] = serial;
-					const other = entry ^ 1;
-					outX.push(other & 1 ? segX2[sid] : segX1[sid]);
-					outY.push(other & 1 ? segY2[sid] : segY1[sid]);
-					cur = sid;
-					key = segKey[other];
-				}
-				return -1;
-			};
-			const px = chainPx;
-			const py = chainPy;
-			const fx = fwdX;
-			const fy = fwdY;
-			const bx = backX;
-			const by = backY;
-			for (let s = 0; s < nseg; s++) {
-				if (segStamp[s] === serial) continue;
-				segStamp[s] = serial;
-				const kA = segKey[2 * s], kB = segKey[2 * s + 1];
-				fx.length = 0; fy.length = 0;
-				const endKey = walk(s, kB, fx, fy);
-				const closed = endKey === kA;
-				bx.length = 0; by.length = 0;
-				if (!closed) walk(s, kA, bx, by);
-				px.length = 0; py.length = 0;
-				for (let k = bx.length - 1; k >= 0; k--) {
-					px.push(bx[k]);
-					py.push(by[k]);
-				}
-				px.push(segX1[s], segX2[s]);
-				py.push(segY1[s], segY2[s]);
-				for (let k = 0; k < fx.length; k++) {
-					px.push(fx[k]);
-					py.push(fy[k]);
-				}
-				strokeCatmull(px, py, closed);
+				});
+				el.addEventListener('webglcontextrestored', () => {
+					if (mode !== 'webgl2' && initWebGL2()) {
+						resize();
+						fieldDirty = true;
+						needDraw = true;
+						wake();
+					}
+				});
+				return el;
 			}
-		}
 
-		function draw(t: number) {
-			if (!ctx) return;
-			// 呼吸相位；变化小于阈值且距离场没变 → 直接沿用上一帧画面（零开销）
-			const phase = 0.5 + BREATHE_AMP * Math.sin(t * BREATHE_FREQ + 0.7);
-			if (!fieldDirty && Math.abs(phase - lastPhase) < REDRAW_EPS) return;
-			lastPhase = phase;
-			if (fieldDirty) {
-				buildDistance();
-				fieldDirty = false;
+			function createHudElement() {
+				const el = document.createElement('div');
+				el.id = HUD_ID;
+				el.className = 'contour-hud';
+				el.setAttribute('aria-label', '地形等高线场状态');
+
+				const elv = document.createElement('span');
+				elv.className = 'contour-hud-elv';
+				elv.textContent = 'ELV ---';
+
+				const sep1 = document.createElement('span');
+				sep1.className = 'contour-hud-sep';
+				sep1.textContent = '·';
+
+				const pos = document.createElement('span');
+				pos.className = 'contour-hud-pos';
+				pos.textContent = 'X ---- Y ----';
+
+				const btn = document.createElement('button');
+				btn.type = 'button';
+				btn.className = 'contour-hud-toggle';
+				btn.addEventListener('click', (e) => {
+					e.stopPropagation();
+					motionEnabled = !motionEnabled;
+					saveMotion(motionEnabled);
+					updateHudToggle();
+					needDraw = true;
+					wake();
+				});
+
+				el.append(elv, sep1, pos, btn);
+				hud = el;
+				hudElv = elv;
+				hudPos = pos;
+				hudToggle = btn;
+				updateHudToggle();
 			}
-			ctx.clearRect(0, 0, w, h);
-			bucketByRing(phase);
-			ctx.lineWidth = 1;
-			ctx.lineCap = 'round';
-			ctx.lineJoin = 'round';
-			for (let k = 0; k < RING_COUNT; k++) {
-				ctx.strokeStyle = k === ACCENT_RING ? colors.tracer : colors.line;
-				ctx.globalAlpha = RING_ALPHA * (1 - FADE_OUTER * (k / Math.max(1, RING_COUNT - 1)));
-				traceRing(k, ringDist(k + 0.5 + phase));
+
+			function updateHudToggle() {
+				if (!hudToggle) return;
+				hudToggle.dataset.active = motionEnabled ? 'true' : 'false';
+				hudToggle.textContent = motionEnabled ? 'LIVE' : 'IDLE';
+				const label = motionEnabled ? '暂停等高线呼吸动效' : '恢复等高线呼吸动效';
+				hudToggle.setAttribute('aria-label', label);
+				hudToggle.setAttribute('title', label);
 			}
-			ctx.globalAlpha = 1;
-		}
 
-		function frame(now: number) {
-			const sx = window.scrollX || 0;
-			const sy = window.scrollY || 0;
-			if (sx !== scrollX || sy !== scrollY) {
-				scrollX = sx;
-				scrollY = sy;
-				fieldDirty = true;
-			}
-			if (needEnsure) { ensureCoverage(); needEnsure = false; }
-			const t = now * 0.00035;
-			updateField(t);
-			draw(t);
-			raf = requestAnimationFrame(frame);
-		}
-
-		function renderStatic() {
-			scrollX = window.scrollX || 0;
-			scrollY = window.scrollY || 0;
-			if (needEnsure) { ensureCoverage(); needEnsure = false; }
-			const t = 12.3;
-			updateField(t);
-			fieldDirty = true; // 静态模式：每次调用都重画
-			draw(t);
-		}
-
-		function mount() {
-			if (document.getElementById(ID)) return;
-			readColors();
-			canvas = document.createElement('canvas');
-			canvas.id = ID;
-			canvas.style.position = 'fixed';
-			canvas.style.inset = '0';
-			canvas.style.width = '100%';
-			canvas.style.height = '100%';
-			canvas.style.pointerEvents = 'none';
-			canvas.style.zIndex = '-1';
-			document.body.prepend(canvas);
-			ctx = canvas.getContext('2d');
-			if (!ctx) return;
-			resize();
-			bind();
-			if (reduced) renderStatic();
-			else raf = requestAnimationFrame(frame);
-		}
-
-		function bind() {
-			if (bound) return;
-			bound = true;
-			window.addEventListener('resize', () => {
-				resize();
-				for (const el of chosen) delete (el as HTMLElement & { _cfDone?: boolean })._cfDone;
-				groups = [];
-				needEnsure = true;
-				fieldDirty = true;
-				if (reduced) renderStatic();
-			});
-			window.addEventListener('scroll', () => {
-				needEnsure = true;
-				if (reduced) requestAnimationFrame(renderStatic);
-			}, { passive: true });
-			document.addEventListener('visibilitychange', () => {
+			function resize() {
 				if (!canvas) return;
-				if (document.hidden) cancelAnimationFrame(raf);
-				else if (!reduced) raf = requestAnimationFrame(frame);
-			});
-			new MutationObserver(() => {
-				readColors();
+				dpr = Math.min(window.devicePixelRatio || 1, 2);
+				w = window.innerWidth;
+				h = window.innerHeight;
+				if (w <= 0 || h <= 0) return;
+
+				const pw = Math.round(w * dpr);
+				const ph = Math.round(h * dpr);
+				if (canvas.width !== pw || canvas.height !== ph) {
+					canvas.width = pw;
+					canvas.height = ph;
+				}
+				if (mode === 'webgl2' && gl) {
+					gl.viewport(0, 0, pw, ph);
+				} else if (mode === '2d' && ctx2d) {
+					ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+				}
+
+				dcell = Math.max(DCELL_TARGET, Math.sqrt((w * h) / MAX_CELLS));
+				gw = Math.ceil(w / dcell) + 1;
+				gh = Math.ceil(h / dcell) + 1;
+				pad = Math.ceil(MERGE / dcell) + 2;
+				tw = gw + 2 * pad;
+				th = gh + 2 * pad;
+
+				const tn = tw * th;
+				distF = new Float32Array(tn);
+				distFull = new Float32Array(tn);
+				blurTmp = new Float32Array(tn);
+
+				const gn = gw * gh;
+				distCrop = new Float32Array(gn);
+				texData = new Uint8Array(gn * 2);
+
+				const m = Math.max(tw, th);
+				dtOut = new Float32Array(m);
+				dtV = new Int32Array(m);
+				dtZ = new Float32Array(m + 1);
+
 				fieldDirty = true;
-				if (reduced) renderStatic();
-			}).observe(document.documentElement, {
-				attributes: true,
-				attributeFilter: ['class'],
-			});
-			if (document.fonts?.ready) {
-				document.fonts.ready.then(() => {
-					for (const el of chosen) delete (el as HTMLElement & { _cfDone?: boolean })._cfDone;
-					groups = [];
+				needDraw = true;
+			}
+
+			function clearMeasurements() {
+				groups = [];
+				measured = new WeakSet<HTMLElement>();
+				needEnsure = true;
+				fieldDirty = true;
+				needDraw = true;
+			}
+
+			function rebuildSources() {
+				textEls = [];
+				blockEls = [];
+				const main = document.querySelector('main');
+				if (!main) {
+					clearMeasurements();
+					return;
+				}
+
+				const blockSet = new Set<HTMLElement>();
+				for (const el of main.querySelectorAll<HTMLElement>(BLOCK_SEL)) {
+					let nested = false;
+					for (let p = el.parentElement; p && p !== main; p = p.parentElement) {
+						if (blockSet.has(p)) {
+							nested = true;
+							break;
+						}
+					}
+					if (nested) continue;
+					blockSet.add(el);
+					blockEls.push(el);
+				}
+
+				const textSet = new Set<HTMLElement>();
+				for (const el of main.querySelectorAll<HTMLElement>(TEXT_SEL)) {
+					if (el.closest(SKIP_TEXT_INSIDE)) continue;
+					let dup = false;
+					for (let p = el.parentElement; p && p !== main; p = p.parentElement) {
+						if (textSet.has(p)) {
+							dup = true;
+							break;
+						}
+					}
+					if (dup) continue;
+					textSet.add(el);
+					textEls.push(el);
+				}
+
+				clearMeasurements();
+			}
+
+			function measureTextElement(el: HTMLElement): SourceGroup | null {
+				const rect = el.getBoundingClientRect();
+				if (rect.width < 1 || rect.height < 1) return null;
+				// 关键修复：按视口坐标裁剪，而不是拿文档坐标和视口高度比较！
+				if (rect.bottom < -MEASURE_PAD || rect.top > h + MEASURE_PAD) return null;
+
+				const boxes: Box[] = [];
+				const range = document.createRange();
+				const walk = (node: Node) => {
+					if (node.nodeType === Node.TEXT_NODE) {
+						const text = (node as Text).data;
+						if (!text.trim()) return;
+						range.setStart(node, 0);
+						range.setEnd(node, text.length);
+						const rects = range.getClientRects();
+						for (let i = 0; i < rects.length; i++) {
+							const r = rects[i];
+							if (r.width < 1 || r.height < 1) continue;
+							boxes.push({
+								x: r.left + scrollX,
+								y: r.top + scrollY,
+								w: r.width,
+								h: r.height,
+							});
+						}
+					} else if (node.nodeType === Node.ELEMENT_NODE) {
+						const tag = (node as Element).tagName;
+						if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return;
+						for (const child of node.childNodes) walk(child);
+					}
+				};
+				for (const child of el.childNodes) walk(child);
+				range.detach();
+				if (!boxes.length) return null;
+				return {
+					t: rect.top + scrollY,
+					b: rect.bottom + scrollY,
+					boxes,
+				};
+			}
+
+			function measureBlockElement(el: HTMLElement): SourceGroup | null {
+				const rect = el.getBoundingClientRect();
+				if (rect.width < 2 || rect.height < 2) return null;
+				if (rect.bottom < -MEASURE_PAD || rect.top > h + MEASURE_PAD) return null;
+				const inset = 4;
+				const bw = Math.max(4, rect.width - inset * 2);
+				const bh = Math.max(4, rect.height - inset * 2);
+				const x = rect.left + (rect.width - bw) * 0.5 + scrollX;
+				const y = rect.top + (rect.height - bh) * 0.5 + scrollY;
+				return {
+					t: y,
+					b: y + bh,
+					boxes: [{ x, y, w: bw, h: bh }],
+				};
+			}
+
+			function ensureCoverage() {
+				let added = false;
+				for (const el of textEls) {
+					if (measured.has(el) || !el.isConnected) continue;
+					const g = measureTextElement(el);
+					if (!g) continue;
+					measured.add(el);
+					groups.push(g);
+					added = true;
+				}
+				for (const el of blockEls) {
+					if (measured.has(el) || !el.isConnected) continue;
+					const g = measureBlockElement(el);
+					if (!g) continue;
+					measured.add(el);
+					groups.push(g);
+					added = true;
+				}
+				if (added) {
+					fieldDirty = true;
+					needDraw = true;
+				}
+			}
+
+			// Felzenszwalb & Huttenlocher 一维精确平方欧氏距离变换
+			function dt1d(
+				f: Float32Array,
+				n: number,
+				stride: number,
+				off: number,
+				out: Float32Array,
+				v: Int32Array,
+				z: Float32Array,
+			) {
+				let k = 0;
+				v[0] = 0;
+				z[0] = -INF;
+				z[1] = INF;
+				for (let q = 1; q < n; q++) {
+					const fq = f[off + q * stride];
+					let vk = v[k];
+					let s = (fq + q * q - (f[off + vk * stride] + vk * vk)) / (2 * q - 2 * vk);
+					while (s <= z[k] && k > 0) {
+						k--;
+						vk = v[k];
+						s = (fq + q * q - (f[off + vk * stride] + vk * vk)) / (2 * q - 2 * vk);
+					}
+					k++;
+					v[k] = q;
+					z[k] = s;
+					z[k + 1] = INF;
+				}
+				k = 0;
+				for (let q = 0; q < n; q++) {
+					while (z[k + 1] < q) k++;
+					const d = q - v[k];
+					out[q] = d * d + f[off + v[k] * stride];
+				}
+			}
+
+			function boxBlurH(src: Float32Array, dst: Float32Array, r: number) {
+				const winSize = 2 * r + 1;
+				for (let j = 0; j < th; j++) {
+					const row = j * tw;
+					let sum = 0;
+					for (let k = -r; k <= r; k++) {
+						sum += src[row + Math.max(0, Math.min(tw - 1, k))];
+					}
+					for (let i = 0; i < tw; i++) {
+						dst[row + i] = sum / winSize;
+						const outIdx = Math.max(0, Math.min(tw - 1, i - r));
+						const inIdx = Math.max(0, Math.min(tw - 1, i + r + 1));
+						sum += src[row + inIdx] - src[row + outIdx];
+					}
+				}
+			}
+
+			function boxBlurV(src: Float32Array, dst: Float32Array, r: number) {
+				const winSize = 2 * r + 1;
+				for (let i = 0; i < tw; i++) {
+					let sum = 0;
+					for (let k = -r; k <= r; k++) {
+						sum += src[Math.max(0, Math.min(th - 1, k)) * tw + i];
+					}
+					for (let j = 0; j < th; j++) {
+						dst[j * tw + i] = sum / winSize;
+						const outIdx = Math.max(0, Math.min(th - 1, j - r)) * tw + i;
+						const inIdx = Math.max(0, Math.min(th - 1, j + r + 1)) * tw + i;
+						sum += src[inIdx] - src[outIdx];
+					}
+				}
+			}
+
+			function buildDistance() {
+				const padPx = pad * dcell;
+				const f = distF;
+				f.fill(INF);
+
+				// 1) 在带 overscan 的网格上光栅化墨迹与视觉块
+				const minDocY = scrollY - padPx - MEASURE_PAD;
+				const maxDocY = scrollY + h + padPx + MEASURE_PAD;
+				for (let gi = 0; gi < groups.length; gi++) {
+					const g = groups[gi];
+					if (g.b < minDocY || g.t > maxDocY) continue;
+					const boxes = g.boxes;
+					for (let bi = 0; bi < boxes.length; bi++) {
+						const b = boxes[bi];
+						const x0 = b.x - scrollX;
+						const y0 = b.y - scrollY;
+						const x1 = x0 + b.w;
+						const y1 = y0 + b.h;
+						if (x1 < -padPx || x0 > w + padPx || y1 < -padPx || y0 > h + padPx) continue;
+						const i0 = Math.max(0, Math.floor(x0 / dcell) + pad);
+						const i1 = Math.min(tw - 1, Math.ceil(x1 / dcell) + pad);
+						const j0 = Math.max(0, Math.floor(y0 / dcell) + pad);
+						const j1 = Math.min(th - 1, Math.ceil(y1 / dcell) + pad);
+						for (let j = j0; j <= j1; j++) {
+							const row = j * tw;
+							for (let i = i0; i <= i1; i++) f[row + i] = 0;
+						}
+					}
+				}
+
+				// 2) 二维精确欧氏距离变换
+				for (let j = 0; j < th; j++) {
+					const off = j * tw;
+					dt1d(f, tw, 1, off, dtOut, dtV, dtZ);
+					for (let i = 0; i < tw; i++) f[off + i] = dtOut[i];
+				}
+				for (let i = 0; i < tw; i++) {
+					dt1d(f, th, tw, i, dtOut, dtV, dtZ);
+					for (let j = 0; j < th; j++) f[j * tw + i] = dtOut[j];
+				}
+
+				// 3) 换算为像素距离
+				const tn = tw * th;
+				for (let k = 0; k < tn; k++) {
+					distFull[k] = Math.sqrt(f[k]) * dcell;
+				}
+
+				// 4) 两遍盒式平滑（近似各向同性高斯，磨圆折痕且消除方形感）
+				const rBlur = MERGE > 0 ? Math.max(1, Math.round(MERGE / (dcell * 1.45))) : 0;
+				if (rBlur > 0) {
+					boxBlurH(distFull, blurTmp, rBlur);
+					boxBlurV(blurTmp, distFull, rBlur);
+					boxBlurH(distFull, blurTmp, rBlur);
+					boxBlurV(blurTmp, distFull, rBlur);
+				}
+
+				// 5) 裁出视口内部网格并编码 RG8（1/32 px 精度）
+				for (let j = 0; j < gh; j++) {
+					const srcRow = (j + pad) * tw + pad;
+					const dstRow = j * gw;
+					for (let i = 0; i < gw; i++) {
+						const d = distFull[srcRow + i];
+						const idx = dstRow + i;
+						distCrop[idx] = d;
+						const u = Math.max(0, Math.min(65535, Math.round(d * SCALE_RG8)));
+						texData[idx * 2] = u >> 8;
+						texData[idx * 2 + 1] = u & 255;
+					}
+				}
+
+				// 6) 仅在 dist 变更时上传纹理
+				if (mode === 'webgl2' && gl && glTex) {
+					gl.bindTexture(gl.TEXTURE_2D, glTex);
+					gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+					if (glTexW !== gw || glTexH !== gh) {
+						gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, gw, gh, 0, gl.RG, gl.UNSIGNED_BYTE, texData);
+						glTexW = gw;
+						glTexH = gh;
+					} else {
+						gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gw, gh, gl.RG, gl.UNSIGNED_BYTE, texData);
+					}
+				}
+
+				fieldDirty = false;
+				needDraw = true;
+			}
+
+			function sampleElevation(px: number, py: number): number {
+				if (gw < 2 || gh < 2 || !distCrop.length) return NaN;
+				const gx = Math.max(0, Math.min(gw - 1.001, px / dcell));
+				const gy = Math.max(0, Math.min(gh - 1.001, py / dcell));
+				const i0 = Math.floor(gx);
+				const j0 = Math.floor(gy);
+				const fx = gx - i0;
+				const fy = gy - j0;
+				const row0 = j0 * gw + i0;
+				const row1 = row0 + gw;
+				const a = distCrop[row0];
+				const b = distCrop[row0 + 1];
+				const c = distCrop[row1];
+				const d = distCrop[row1 + 1];
+				return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+			}
+
+			function updateHud() {
+				if (!hudElv || !hudPos) return;
+				if (!cursor.seen || cursor.targetAmp < 0.5) {
+					const key = 'idle';
+					if (key !== lastHudKey) {
+						lastHudKey = key;
+						hudElv.textContent = 'ELV ---';
+						hudPos.textContent = 'X ---- Y ----';
+					}
+					return;
+				}
+				const x = Math.max(0, Math.round(cursor.tx));
+				const y = Math.max(0, Math.round(cursor.ty));
+				const d = sampleElevation(cursor.tx, cursor.ty);
+				const elvStr = Number.isFinite(d) ? `${Math.max(0, Math.round(d)).toString().padStart(3, '0')}px` : '---';
+				const posStr = `X ${x.toString().padStart(4, '0')} Y ${y.toString().padStart(4, '0')}`;
+				const key = `${elvStr}|${posStr}`;
+				if (key !== lastHudKey) {
+					lastHudKey = key;
+					hudElv.textContent = `ELV ${elvStr}`;
+					hudPos.textContent = posStr;
+				}
+			}
+
+			function ringDist(k: number): number {
+				return (RING_GAP * (Math.pow(RING_GROWTH, k) - 1)) / (RING_GROWTH - 1);
+			}
+
+			// ---- Canvas 2D 降级绘制（Marching Squares） ----
+			const CASES_2D: Record<number, [number, number][]> = {
+				1: [[3, 0]], 2: [[0, 1]], 3: [[3, 1]], 4: [[1, 2]],
+				5: [[3, 0], [1, 2]], 6: [[0, 2]], 7: [[3, 2]], 8: [[2, 3]],
+				9: [[0, 2]], 10: [[0, 1], [2, 3]], 11: [[1, 2]], 12: [[3, 1]],
+				13: [[0, 1]], 14: [[3, 0]],
+			};
+
+			function edgePt2D(
+				e: number,
+				x0: number,
+				y0: number,
+				tl: number,
+				tr: number,
+				br: number,
+				bl: number,
+				level: number,
+			): [number, number] {
+				let a: number, b: number, px: number, py: number, dx: number, dy: number;
+				if (e === 0) { a = tl; b = tr; px = x0; py = y0; dx = dcell; dy = 0; }
+				else if (e === 1) { a = tr; b = br; px = x0 + dcell; py = y0; dx = 0; dy = dcell; }
+				else if (e === 2) { a = bl; b = br; px = x0; py = y0 + dcell; dx = dcell; dy = 0; }
+				else { a = tl; b = bl; px = x0; py = y0; dx = 0; dy = dcell; }
+				const diff = b - a;
+				const t = Math.abs(diff) < 1e-6 ? 0.5 : Math.max(0, Math.min(1, (level - a) / diff));
+				return [px + dx * t, py + dy * t];
+			}
+
+			function drawCanvas2D(phase: number) {
+				if (!ctx2d) return;
+				ctx2d.clearRect(0, 0, w, h);
+				ctx2d.lineCap = 'round';
+				ctx2d.lineJoin = 'round';
+
+				// 计算叠加光标隆起后的距离拷贝（仅 2D 降级路径使用）
+				const hasCursor = cursor.amp > 0.01 && cursor.x > -900;
+				const baseAlpha = palette.isDark ? 0.62 : 0.52;
+				const indexAlpha = palette.isDark ? 0.85 : 0.72;
+
+				const sample2d = (idx: number, i: number, j: number): number => {
+					const d = distCrop[idx];
+					if (!hasCursor) return d;
+					const dx = i * dcell - cursor.x;
+					const dy = j * dcell - cursor.y;
+					const r = Math.hypot(dx, dy);
+					if (r >= 175) return d;
+					const u = 1 - r / 175;
+					const s = u * u * (3 - 2 * u);
+					const fade = Math.max(0, Math.min(1, d / 14));
+					return d - cursor.amp * 34 * s * fade;
+				};
+
+				for (let k = 0; k < RING_COUNT; k++) {
+					const level = ringDist(k + 0.5 + phase);
+					const isIndex = k >= 1 && (k + 3) % 4 === 0;
+					const outerFade = 1 - 0.55 * (k / Math.max(1, RING_COUNT - 1));
+					ctx2d.strokeStyle = isIndex ? palette.indexHex : palette.lineHex;
+					ctx2d.lineWidth = isIndex ? 1.35 : 1.0;
+					ctx2d.globalAlpha = (isIndex ? indexAlpha : baseAlpha) * outerFade;
+					ctx2d.beginPath();
+					for (let j = 0; j < gh - 1; j++) {
+						const row = j * gw;
+						const y0 = j * dcell;
+						for (let i = 0; i < gw - 1; i++) {
+							const idx = row + i;
+							const tl = sample2d(idx, i, j);
+							const tr = sample2d(idx + 1, i + 1, j);
+							const br = sample2d(idx + gw + 1, i + 1, j + 1);
+							const bl = sample2d(idx + gw, i, j + 1);
+							const mask =
+								(tl > level ? 1 : 0) |
+								(tr > level ? 2 : 0) |
+								(br > level ? 4 : 0) |
+								(bl > level ? 8 : 0);
+							if (mask === 0 || mask === 15) continue;
+							const edges = CASES_2D[mask];
+							if (!edges) continue;
+							const x0 = i * dcell;
+							for (let e = 0; e < edges.length; e++) {
+								const p1 = edgePt2D(edges[e][0], x0, y0, tl, tr, br, bl, level);
+								const p2 = edgePt2D(edges[e][1], x0, y0, tl, tr, br, bl, level);
+								ctx2d.moveTo(p1[0], p1[1]);
+								ctx2d.lineTo(p2[0], p2[1]);
+							}
+						}
+					}
+					ctx2d.stroke();
+				}
+				ctx2d.globalAlpha = 1;
+			}
+
+			function drawWebGL2(phase: number, nowSec: number) {
+				if (!gl || !glProg || !glVao || !glTex) return;
+				for (let i = 0; i < 3; i++) {
+					const rp = ripples[i];
+					const age = nowSec - rp.start;
+					if (rp.active && age <= 1.45) {
+						rippleUniform[i * 4] = rp.x;
+						rippleUniform[i * 4 + 1] = rp.y;
+						rippleUniform[i * 4 + 2] = age;
+						rippleUniform[i * 4 + 3] = 1.0;
+					} else {
+						rp.active = false;
+						rippleUniform[i * 4 + 3] = 0.0;
+					}
+				}
+
+				gl.clearColor(0, 0, 0, 0);
+				gl.clear(gl.COLOR_BUFFER_BIT);
+				gl.useProgram(glProg);
+				gl.bindVertexArray(glVao);
+				gl.activeTexture(gl.TEXTURE0);
+				gl.bindTexture(gl.TEXTURE_2D, glTex);
+				gl.uniform1i(uLoc.u_dist, 0);
+				gl.uniform2i(uLoc.u_grid, gw, gh);
+				gl.uniform2f(uLoc.u_res, canvas!.width, canvas!.height);
+				gl.uniform1f(uLoc.u_dpr, dpr);
+				gl.uniform1f(uLoc.u_dcell, dcell);
+				gl.uniform1f(uLoc.u_phase, phase);
+				gl.uniform2f(uLoc.u_cursor, cursor.x, cursor.y);
+				gl.uniform1f(uLoc.u_cursorAmp, cursor.amp);
+				gl.uniform4fv(uLoc.u_ripples, rippleUniform);
+				gl.uniform3f(uLoc.u_lineColor, palette.line[0], palette.line[1], palette.line[2]);
+				gl.uniform3f(uLoc.u_indexColor, palette.index[0], palette.index[1], palette.index[2]);
+				gl.uniform3f(uLoc.u_glowColor, palette.glow[0], palette.glow[1], palette.glow[2]);
+				gl.uniform3f(uLoc.u_tintColor, palette.tint[0], palette.tint[1], palette.tint[2]);
+				gl.uniform1f(uLoc.u_lineAlpha, palette.isDark ? 0.62 : 0.52);
+				gl.uniform1f(uLoc.u_indexAlpha, palette.isDark ? 0.85 : 0.72);
+				gl.uniform1f(uLoc.u_tintAlpha, palette.isDark ? 0.32 : 0.18);
+				gl.drawArrays(gl.TRIANGLES, 0, 3);
+			}
+
+			function hasActiveRipples(nowSec: number): boolean {
+				for (let i = 0; i < 3; i++) {
+					if (ripples[i].active && nowSec - ripples[i].start <= 1.45) return true;
+				}
+				return false;
+			}
+
+			function tick(now: number) {
+				running = false;
+				if (document.hidden || mode === 'none' || !canvas?.isConnected) return;
+
+				const nowSec = now * 0.001;
+				const dt = lastNow > 0 ? Math.min(0.05, Math.max(0, nowSec - lastNow)) : 0.016;
+				lastNow = nowSec;
+
+				// 同步滚动
+				const sx = window.scrollX || 0;
+				const sy = window.scrollY || 0;
+				if (sx !== scrollX || sy !== scrollY) {
+					scrollX = sx;
+					scrollY = sy;
 					needEnsure = true;
 					fieldDirty = true;
-					if (reduced) renderStatic();
-				});
-			}
-			window.addEventListener('load', () => {
-				for (const el of chosen) delete (el as HTMLElement & { _cfDone?: boolean })._cfDone;
-				groups = [];
-				needEnsure = true;
-				fieldDirty = true;
-			});
-			document.addEventListener('pointermove', (e) => {
-				if (!cursor.seen) {
-					cursor.x = e.clientX;
-					cursor.y = e.clientY;
-					cursor.seen = true;
 				}
-				cursor.tx = e.clientX;
-				cursor.ty = e.clientY;
-				cursor.targetAmp = 1;
-			});
-			document.addEventListener('pointerout', (e) => {
-				if (!e.relatedTarget) cursor.targetAmp = 0;
-			});
-			window.addEventListener('blur', () => {
-				cursor.targetAmp = 0;
-			});
-		}
 
-		document.addEventListener('astro:page-load', () => {
-			rebuildSources();
-			mount();
-		});
-		if (document.readyState === 'loading') {
-			document.addEventListener('DOMContentLoaded', () => {
+				if (needEnsure) {
+					ensureCoverage();
+					needEnsure = false;
+				}
+
+				// 平滑光标位置与强度
+				const ox = cursor.x;
+				const oy = cursor.y;
+				const oa = cursor.amp;
+				cursor.x += (cursor.tx - cursor.x) * CURSOR_POS_LERP;
+				cursor.y += (cursor.ty - cursor.y) * CURSOR_POS_LERP;
+				cursor.amp += (cursor.targetAmp - cursor.amp) * CURSOR_AMP_LERP;
+				if (Math.abs(cursor.tx - cursor.x) < 0.05) cursor.x = cursor.tx;
+				if (Math.abs(cursor.ty - cursor.y) < 0.05) cursor.y = cursor.ty;
+				if (Math.abs(cursor.targetAmp - cursor.amp) < 0.002) cursor.amp = cursor.targetAmp;
+				const cursorMoving =
+					Math.abs(cursor.x - ox) > 0.01 ||
+					Math.abs(cursor.y - oy) > 0.01 ||
+					Math.abs(cursor.amp - oa) > 0.001;
+
+				if (cursorMoving) needDraw = true;
+
+				if (motionEnabled) {
+					phaseTime += dt;
+					staticPhase = 0.5 + BREATHE_AMP * Math.sin(phaseTime * BREATHE_FREQ + 0.7);
+					needDraw = true;
+				}
+
+				const rippling = mode === 'webgl2' && hasActiveRipples(nowSec);
+				if (rippling) needDraw = true;
+
+				if (fieldDirty) {
+					buildDistance();
+				}
+
+				if (needDraw) {
+					if (mode === 'webgl2') drawWebGL2(staticPhase, nowSec);
+					else if (mode === '2d') drawCanvas2D(staticPhase);
+					needDraw = false;
+				}
+
+				updateHud();
+
+				const keepGoing = motionEnabled || cursorMoving || rippling || fieldDirty || needEnsure;
+				if (keepGoing) {
+					running = true;
+					raf = requestAnimationFrame(tick);
+				}
+			}
+
+			function wake() {
+				if (running || document.hidden || mode === 'none') return;
+				lastNow = performance.now() * 0.001;
+				running = true;
+				raf = requestAnimationFrame(tick);
+			}
+
+			function stopLoop() {
+				if (raf) {
+					cancelAnimationFrame(raf);
+					raf = 0;
+				}
+				running = false;
+			}
+
+			function attachMainObservers() {
+				const main = document.querySelector('main');
+				if (main === observedMain) return;
+				mainObserver?.disconnect();
+				domObserver?.disconnect();
+				observedMain = main;
+				if (!main) return;
+
+				const scheduleRebuild = () => {
+					window.clearTimeout(rebuildTimer);
+					rebuildTimer = window.setTimeout(() => {
+						rebuildSources();
+						wake();
+					}, 120);
+				};
+
+				mainObserver = new ResizeObserver(scheduleRebuild);
+				mainObserver.observe(main);
+
+				domObserver = new MutationObserver((mutations) => {
+					// 忽略单纯 class/style 高亮切换（如 TOC active）
+					for (const m of mutations) {
+						if (m.type === 'childList') {
+							scheduleRebuild();
+							break;
+						}
+					}
+				});
+				domObserver.observe(main, { childList: true, subtree: true });
+			}
+
+			function ensureMounted() {
+				if (!canvas) {
+					canvas = createCanvasElement();
+				}
+				if (!canvas.isConnected) {
+					document.body.prepend(canvas);
+				}
+				if (!hud) {
+					createHudElement();
+				}
+				if (hud && !hud.isConnected) {
+					document.body.append(hud);
+				}
+				if (mode === 'none') {
+					if (!initWebGL2()) initCanvas2D();
+					resize();
+				}
+			}
+
+			function bindGlobalEvents() {
+				window.addEventListener('resize', () => {
+					resize();
+					clearMeasurements();
+					wake();
+				});
+
+				window.addEventListener(
+					'scroll',
+					() => {
+						needEnsure = true;
+						fieldDirty = true;
+						wake();
+					},
+					{ passive: true },
+				);
+
+				document.addEventListener('visibilitychange', () => {
+					if (document.hidden) {
+						stopLoop();
+					} else {
+						lastNow = 0;
+						needDraw = true;
+						wake();
+					}
+				});
+
+				new MutationObserver(() => {
+					readPalette();
+					wake();
+				}).observe(document.documentElement, {
+					attributes: true,
+					attributeFilter: ['class'],
+				});
+
+				reducedMedia.addEventListener('change', (e) => {
+					try {
+						if (localStorage.getItem(STORAGE_KEY)) return;
+					} catch {
+						// ignore
+					}
+					motionEnabled = !e.matches;
+					updateHudToggle();
+					wake();
+				});
+
+				document.addEventListener('pointermove', (e) => {
+					if (!cursor.seen) {
+						cursor.x = e.clientX;
+						cursor.y = e.clientY;
+						cursor.seen = true;
+					}
+					cursor.tx = e.clientX;
+					cursor.ty = e.clientY;
+					cursor.targetAmp = 1;
+					wake();
+				});
+
+				document.addEventListener('pointerout', (e) => {
+					if (!e.relatedTarget) {
+						cursor.targetAmp = 0;
+						wake();
+					}
+				});
+
+				window.addEventListener('blur', () => {
+					cursor.targetAmp = 0;
+					wake();
+				});
+
+				document.addEventListener('pointerdown', (e) => {
+					if (e.button !== 0) return;
+					const target = e.target as Element | null;
+					if (target?.closest(INTERACTIVE_SEL)) return;
+					const rp = ripples[rippleIdx];
+					rippleIdx = (rippleIdx + 1) % 3;
+					rp.x = e.clientX;
+					rp.y = e.clientY;
+					rp.start = performance.now() * 0.001;
+					rp.active = true;
+					wake();
+				});
+
+				if (document.fonts?.ready) {
+					document.fonts.ready.then(() => {
+						clearMeasurements();
+						wake();
+					});
+				}
+
+				document.addEventListener('astro:after-swap', () => {
+					ensureMounted();
+					readPalette();
+					needDraw = true;
+				});
+
+				document.addEventListener('astro:page-load', onPageLoad);
+			}
+
+			function onPageLoad() {
+				ensureMounted();
+				readPalette();
+				scrollX = window.scrollX || 0;
+				scrollY = window.scrollY || 0;
+				observedMain = null;
+				attachMainObservers();
 				rebuildSources();
-				mount();
-			}, { once: true });
-		} else {
-			rebuildSources();
-			mount();
-		}
-	})();
+				wake();
+			}
+
+			win.__contourFieldState = { ensureMounted, onPageLoad };
+
+			bindGlobalEvents();
+			if (document.readyState === 'loading') {
+				document.addEventListener('DOMContentLoaded', onPageLoad, { once: true });
+			} else {
+				onPageLoad();
+			}
+		})();
+	}
 </script>

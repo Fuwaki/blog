@@ -2,19 +2,62 @@
 import { type CollectionEntry, getCollection, render } from 'astro:content';
 import BlogPost from '../../layouts/BlogPost.astro';
 
-export async function getStaticPaths() {
-	const posts = await getCollection('blog');
-	return posts.map((post) => ({
-		params: { slug: post.id },
-		props: post,
-	}));
+interface NavPost {
+	id: string;
+	title: string;
 }
-type Props = CollectionEntry<'blog'>;
 
-const post = Astro.props;
-const { Content } = await render(post);
+export async function getStaticPaths() {
+	const posts = (await getCollection('blog')).sort(
+		(a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf(),
+	);
+
+	return posts.map((post, index) => {
+		const newer = index > 0 ? posts[index - 1] : null;
+		const older = index < posts.length - 1 ? posts[index + 1] : null;
+		const nextPost: NavPost | null = newer
+			? { id: newer.id, title: newer.data.title }
+			: null;
+		const prevPost: NavPost | null = older
+			? { id: older.id, title: older.data.title }
+			: null;
+		return {
+			params: { slug: post.id },
+			props: { post, prevPost, nextPost },
+		};
+	});
+}
+
+interface Props {
+	post: CollectionEntry<'blog'>;
+	prevPost: NavPost | null;
+	nextPost: NavPost | null;
+}
+
+const { post, prevPost, nextPost } = Astro.props;
+const { Content, headings } = await render(post);
+
+// 统计正文字符（中文按字、英文/数字按词），排除代码块与标记符号
+const rawBody = post.body ?? '';
+const cleaned = rawBody
+	.replace(/```[\s\S]*?```/g, ' ')
+	.replace(/<[^>]+>/g, ' ')
+	.replace(/^\s*import\s+.*$/gm, ' ')
+	.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+	.replace(/[`*_#>$\\{}|]/g, ' ');
+const cjkCount = (cleaned.match(/[\u4e00-\u9fff]/g) ?? []).length;
+const latinWords = (cleaned.match(/[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*/g) ?? []).length;
+const wordCount = cjkCount + latinWords;
+const readingMinutes = Math.max(1, Math.round(wordCount / 350));
 ---
 
-<BlogPost {...post.data}>
+<BlogPost
+	{...post.data}
+	headings={headings}
+	wordCount={wordCount}
+	readingMinutes={readingMinutes}
+	prevPost={prevPost}
+	nextPost={nextPost}
+>
 	<Content />
 </BlogPost>

@@ -13,28 +13,20 @@ const year = new Date().getFullYear();
 			<a href="/rss.xml">RSS</a>
 		</div>
 		<p class="copy">
-			© {year} {SITE_AUTHOR} · <span class="motto">git merge --social-branch=friend</span>
+			© {year} {SITE_AUTHOR} <span class="sep">/</span>{' '}
+			<span class="motto">git merge --social-branch=friend</span>
 		</p>
 	</div>
 </footer>
 
 <style>
 	footer {
-		border-top: 1px solid var(--border);
-		padding: 2em 1em 3em;
+		border-top: 1px solid var(--border-subtle);
+		padding: 1.8em 1em 3em;
 		color: var(--fg-muted);
-		font-size: 0.85em;
-		position: relative;
-	}
-	footer::before {
-		content: '';
-		position: absolute;
-		top: -1px;
-		left: 50%;
-		transform: translateX(-50%);
-		width: 60px;
-		height: 1px;
-		background: var(--accent-light);
+		font-family: var(--font-mono);
+		font-size: 0.76rem;
+		font-variant-numeric: tabular-nums;
 	}
 	.inner {
 		max-width: var(--max-w);
@@ -43,23 +35,32 @@ const year = new Date().getFullYear();
 		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
-		gap: 0.8em;
+		gap: 0.8em 1.5em;
 	}
 	.links {
 		display: flex;
-		gap: 1.2em;
+		flex-wrap: wrap;
+		gap: 1.15em;
 	}
 	.links a {
 		color: var(--fg-muted);
 		text-decoration: none;
-		transition: color 0.2s ease;
+		transition: color 0.16s ease;
 	}
-	.links a::after { display: none; }
 	.links a:hover {
 		color: var(--accent);
+		text-decoration: none;
 	}
-	.copy { margin: 0; }
-	.motto { opacity: 0.6; }
+	.copy {
+		margin: 0;
+	}
+	.sep {
+		margin: 0 0.35em;
+		opacity: 0.45;
+	}
+	.motto {
+		opacity: 0.72;
+	}
 	@media (max-width: 640px) {
 		.inner {
 			flex-direction: column;

@@ -23,8 +23,11 @@ const tags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]);
 	<body>
 		<Header />
 		<main>
-			<h1>标签</h1>
-			<p class="hint">共 {tags.length} 个标签</p>
+			<header class="page-head">
+				<p class="kicker">TOPICS // {String(tags.length).padStart(2, '0')} TAGS</p>
+				<h1>标签</h1>
+				<p class="hint">共 {tags.length} 个标签 · 按关联文章数排序</p>
+			</header>
 			<div class="tag-cloud">
 				{tags.map(([tag, count]) => (
 					<a class="tag" href={`/tags/${tag}/`}>
@@ -38,9 +41,31 @@ const tags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]);
 </html>
 
 <style>
-	h1 { margin-bottom: 0.2em; }
-	.hint { color: var(--fg-muted); font-size: 0.88em; margin-bottom: 1.5em; }
-	.tag-cloud { display: flex; flex-wrap: wrap; gap: 0.6em; }
-	.tag { font-size: 0.9em; padding: 0.25em 0.7em; }
-	.tag sup { opacity: 0.6; margin-left: 2px; }
+	.page-head {
+		padding-bottom: 1.2em;
+		margin-bottom: 1.8em;
+		border-bottom: 1px solid var(--border-subtle);
+	}
+	h1 {
+		margin-bottom: 0.25em;
+	}
+	.hint {
+		color: var(--fg-muted);
+		font-family: var(--font-mono);
+		font-size: 0.8rem;
+		margin: 0;
+	}
+	.tag-cloud {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.65em;
+	}
+	.tag {
+		font-size: 0.84rem;
+		padding: 0.25em 0.72em;
+	}
+	.tag sup {
+		opacity: 0.58;
+		margin-left: 2px;
+	}
 </style>

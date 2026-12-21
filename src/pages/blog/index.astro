@@ -19,11 +19,14 @@ const posts = (await getCollection('blog')).sort(
 	<body>
 		<Header />
 		<main>
-			<h1>文章</h1>
-			<p class="hint">
-				共 {posts.length} 篇 · 按时间倒序 ·{' '}
-				<a href="/tags/">按标签浏览 →</a>
-			</p>
+			<header class="page-head">
+				<p class="kicker">ARCHIVE // {String(posts.length).padStart(2, '0')} ENTRIES</p>
+				<h1>文章</h1>
+				<p class="hint">
+					共 {posts.length} 篇 · 按时间倒序 ·{' '}
+					<a href="/tags/">按标签浏览 →</a>
+				</p>
+			</header>
 			<PostList posts={posts} />
 		</main>
 		<Footer />
@@ -31,6 +34,18 @@ const posts = (await getCollection('blog')).sort(
 </html>
 
 <style>
-	h1 { margin-bottom: 0.2em; }
-	.hint { color: var(--fg-muted); font-size: 0.88em; }
+	.page-head {
+		padding-bottom: 1.2em;
+		margin-bottom: 0.8em;
+		border-bottom: 1px solid var(--border-subtle);
+	}
+	h1 {
+		margin-bottom: 0.25em;
+	}
+	.hint {
+		color: var(--fg-muted);
+		font-family: var(--font-mono);
+		font-size: 0.8rem;
+		margin: 0;
+	}
 </style>

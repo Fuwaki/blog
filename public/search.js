@@ -110,12 +110,18 @@
       }, 120);
     });
 
-    document.addEventListener('keydown', function (e) {
-      if (e.key === '/' && document.activeElement !== input) {
-        e.preventDefault();
-        input.focus();
-      }
-    });
+    if (!window.__searchKeyBound) {
+      window.__searchKeyBound = true;
+      document.addEventListener('keydown', function (e) {
+        var el = document.querySelector('#search-input');
+        if (e.key === '/' && el && document.activeElement !== el) {
+          var tag = document.activeElement && document.activeElement.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+          e.preventDefault();
+          el.focus();
+        }
+      });
+    }
 
     loadIndex().then(function () {
       if (initQ) render(initQ);
